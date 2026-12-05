@@ -294,6 +294,92 @@ class GitHubAppImporter:
     def host_architecture(cls) -> str:
         return cls.normalize_architecture(platform.machine()) or "amd64"
 
+    def check_repository_status(self, repository_url: str, timeout: int = 10) -> Dict[str, Any]:
+        """Check whether a GitHub repository exists or returns 404 Not Found.
+
+        Uses the GitHub REST API when a token is configured (falling back to the
+        web URL on 403/429 rate-limit responses), or ``HEAD https://github.com/...``
+        when unauthenticated to avoid the 60 req/hr API rate limit.
+        Only an explicit HTTP 404 is reported as ``not_found``; transient network
+        errors, timeouts, or 403/429/5xx responses are reported as ``error``.
+        """
+        try:
+            owner, repo = self.parse_repository_url(repository_url)
+        except GitHubImportError as exc:
+            logger.warning("Invalid GitHub repository URL %s: %s", repository_url, exc)
+            return {"status": "error", "http_status": None, "error": "Invalid GitHub repository URL"}
+
+        if self.session.headers.get("Authorization"):
+            try:
+                api_resp = self.session.get(
+                    f"{GITHUB_API_BASE}/repos/{owner}/{repo}",
+                    timeout=timeout,
+                )
+                if api_resp.status_code == 200:
+                    return {"status": "ok", "http_status": 200, "error": None}
+                if api_resp.status_code == 404:
+                    return {
+                        "status": "not_found",
+                        "http_status": 404,
+                        "error": "Repository not found (404)",
+                    }
+                if api_resp.status_code == 403:
+                    remaining = api_resp.headers.get("X-RateLimit-Remaining")
+                    message = ""
+                    try:
+                        message = (api_resp.json() or {}).get("message", "")
+                    except Exception:
+                        message = ""
+                    is_rate_limited = remaining == "0" or "rate limit" in message.lower()
+                    if not is_rate_limited:
+                        return {
+                            "status": "error",
+                            "http_status": 403,
+                            "error": "GitHub API returned 403 (forbidden); token may lack access to this repo",
+                        }
+                elif api_resp.status_code != 429:
+                    return {
+                        "status": "error",
+                        "http_status": api_resp.status_code,
+                        "error": f"GitHub API returned status {api_resp.status_code}",
+                    }
+            except requests.RequestException as exc:
+                logger.warning("GitHub API status check failed for %s/%s: %s", owner, repo, exc)
+                return {"status": "error", "http_status": None, "error": "GitHub API request failed"}
+
+        web_url = f"https://github.com/{owner}/{repo}"
+        try:
+            head_fn = getattr(self.session, "head", None)
+            if callable(head_fn):
+                web_resp = head_fn(web_url, allow_redirects=True, timeout=timeout)
+            else:
+                web_resp = None
+
+            if web_resp is None or web_resp.status_code == 405:
+                web_resp = self.session.get(
+                    web_url, allow_redirects=True, timeout=timeout, stream=True
+                )
+                close_fn = getattr(web_resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            if web_resp.status_code == 200:
+                return {"status": "ok", "http_status": 200, "error": None}
+            if web_resp.status_code == 404:
+                return {
+                    "status": "not_found",
+                    "http_status": 404,
+                    "error": "Repository not found (404)",
+                }
+            return {
+                "status": "error",
+                "http_status": web_resp.status_code,
+                "error": f"GitHub returned status {web_resp.status_code}",
+            }
+        except requests.RequestException as exc:
+            logger.warning("GitHub web status check failed for %s/%s: %s", owner, repo, exc)
+            return {"status": "error", "http_status": None, "error": "Repository check request failed"}
+
     def _get_json(self, path: str) -> Dict[str, Any]:
         response = self.session.get(f"{GITHUB_API_BASE}{path}", timeout=20)
         if response.status_code == 404:

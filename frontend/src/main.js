@@ -6,6 +6,7 @@ import AppDetail from './views/AppDetail.vue'
 import Settings from './views/Settings.vue'
 import GitHubImports from './views/GitHubImports.vue'
 import DockerHubImports from './views/DockerHubImports.vue'
+import GitHubNotFound from './views/GitHubNotFound.vue'
 import Imports from './views/Imports.vue'
 import NewApps from './views/NewApps.vue'
 import imageFallback from './directives/imageFallback'
@@ -49,6 +50,11 @@ const routes = [
                 path: 'dockerhub',
                 name: 'DockerHubImports',
                 component: DockerHubImports
+            },
+            {
+                path: 'not-found',
+                name: 'GitHubNotFound',
+                component: GitHubNotFound
             }
         ]
     }

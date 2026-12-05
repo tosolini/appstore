@@ -74,7 +74,7 @@
         <div class="screenshots-grid">
           <div
             v-for="(img, idx) in visibleScreenshots"
-            :key="img"
+            :key="`${img}-${idx}`"
             class="screenshot-wrapper"
             @click="openLightbox(idx)"
             role="button"

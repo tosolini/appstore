@@ -737,7 +737,7 @@ def test_check_repository_status_rate_limit_fallback_and_network_error():
 
         def get(self, url, **kwargs):
             if urlparse(url).hostname == "api.github.com":
-                return FakeResponse(status_code=403)
+                return FakeResponse(status_code=403, headers={"X-RateLimit-Remaining": "0"})
             raise AssertionError(f"Unexpected GET {url}")
 
         def head(self, url, **kwargs):

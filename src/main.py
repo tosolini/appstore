@@ -1640,8 +1640,13 @@ async def check_github_imports_404(db: Session = Depends(get_db)) -> dict:
 def check_github_imports_404_stream(db: Session = Depends(get_db)):
     """Stream NDJSON progress events while checking all GitHub repositories for HTTP 404."""
     records = load_persisted_imported_apps(db)
-    github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
-    total = len(github_records)
+    targets = [
+        (r.id, r.source_url)
+        for r in records
+        if not is_dockerhub_source_url(r.source_url)
+    ]
+    total = len(targets)
+    db_bind = db.get_bind()
     checked_at = datetime.utcnow()
 
     def event_stream():
@@ -1668,8 +1673,8 @@ def check_github_imports_404_stream(db: Session = Depends(get_db)):
         max_workers = min(12, total)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_id = {
-                executor.submit(_check_single_github_repo, record.source_url): record.id
-                for record in github_records
+                executor.submit(_check_single_github_repo, source_url): record_id
+                for record_id, source_url in targets
             }
             for future in as_completed(future_to_id):
                 record_id = future_to_id[future]
@@ -1703,16 +1708,27 @@ def check_github_imports_404_stream(db: Session = Depends(get_db)):
                     }) + "\n"
 
         not_found_apps = []
-        for record in github_records:
-            res = results_by_id.get(record.id, {"status": "error", "http_status": None, "error": "Check skipped"})
-            record.repo_status = res["status"]
-            record.last_check_status_code = res.get("http_status")
-            record.last_check_error = res.get("error")
-            record.last_checked_at = checked_at
-            if res["status"] == "not_found":
-                not_found_apps.append(_serialize_import_record(record))
-
-        db.commit()
+        stream_db = Session(bind=db_bind)
+        try:
+            persisted_records = (
+                stream_db.query(GitHubImportedApp)
+                .filter(GitHubImportedApp.id.in_([record_id for record_id, _ in targets]))
+                .all()
+            )
+            for record in persisted_records:
+                res = results_by_id.get(
+                    record.id,
+                    {"status": "error", "http_status": None, "error": "Check skipped"},
+                )
+                record.repo_status = res["status"]
+                record.last_check_status_code = res.get("http_status")
+                record.last_check_error = res.get("error")
+                record.last_checked_at = checked_at
+                if res["status"] == "not_found":
+                    not_found_apps.append(_serialize_import_record(record))
+            stream_db.commit()
+        finally:
+            stream_db.close()
 
         yield json.dumps({
             "type": "done",

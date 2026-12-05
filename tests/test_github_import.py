@@ -728,6 +728,7 @@ def test_check_repository_status_ok_and_404_via_web_head():
 
 
 def test_check_repository_status_rate_limit_fallback_and_network_error():
+    from urllib.parse import urlparse
     import requests as req_lib
 
     class FallbackSession:
@@ -735,7 +736,7 @@ def test_check_repository_status_rate_limit_fallback_and_network_error():
             self.headers = {"Authorization": "Bearer test-token"}
 
         def get(self, url, **kwargs):
-            if "api.github.com" in url:
+            if urlparse(url).hostname == "api.github.com":
                 return FakeResponse(status_code=403)
             raise AssertionError(f"Unexpected GET {url}")
 
@@ -759,7 +760,7 @@ def test_check_repository_status_rate_limit_fallback_and_network_error():
     res_err = failing_importer.check_repository_status("https://github.com/acme/slow")
     assert res_err["status"] == "error"
     assert res_err["http_status"] is None
-    assert "timed out" in res_err["error"]
+    assert res_err["error"] == "Repository check request failed"
 
 
 def test_github_404_endpoints_flow(monkeypatch):

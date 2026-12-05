@@ -1603,7 +1603,7 @@ async def check_github_imports_404(db: Session = Depends(get_db)) -> dict:
                     results_by_id[record_id] = {
                         "status": "error",
                         "http_status": None,
-                        "error": str(exc)[:450],
+                        "error": "Unexpected error while checking repository",
                     }
 
     ok_count = 0
@@ -1681,7 +1681,7 @@ def check_github_imports_404_stream(db: Session = Depends(get_db)):
                     res = {
                         "status": "error",
                         "http_status": None,
-                        "error": str(exc)[:450],
+                        "error": "Unexpected error while checking repository",
                     }
 
                 results_by_id[record_id] = res

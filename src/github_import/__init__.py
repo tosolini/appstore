@@ -306,7 +306,8 @@ class GitHubAppImporter:
         try:
             owner, repo = self.parse_repository_url(repository_url)
         except GitHubImportError as exc:
-            return {"status": "error", "http_status": None, "error": str(exc)}
+            logger.warning("Invalid GitHub repository URL %s: %s", repository_url, exc)
+            return {"status": "error", "http_status": None, "error": "Invalid GitHub repository URL"}
 
         if self.session.headers.get("Authorization"):
             try:
@@ -329,7 +330,8 @@ class GitHubAppImporter:
                         "error": f"GitHub API returned status {api_resp.status_code}",
                     }
             except requests.RequestException as exc:
-                return {"status": "error", "http_status": None, "error": str(exc)[:450]}
+                logger.warning("GitHub API status check failed for %s/%s: %s", owner, repo, exc)
+                return {"status": "error", "http_status": None, "error": "GitHub API request failed"}
 
         web_url = f"https://github.com/{owner}/{repo}"
         try:
@@ -361,7 +363,8 @@ class GitHubAppImporter:
                 "error": f"GitHub returned status {web_resp.status_code}",
             }
         except requests.RequestException as exc:
-            return {"status": "error", "http_status": None, "error": str(exc)[:450]}
+            logger.warning("GitHub web status check failed for %s/%s: %s", owner, repo, exc)
+            return {"status": "error", "http_status": None, "error": "Repository check request failed"}
 
     def _get_json(self, path: str) -> Dict[str, Any]:
         response = self.session.get(f"{GITHUB_API_BASE}{path}", timeout=20)

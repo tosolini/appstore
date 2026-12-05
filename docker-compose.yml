@@ -77,12 +77,11 @@ services:
 
       # GitHub token (optional) — avoids API rate-limit 403s during imports
       GITHUB_TOKEN: "${GITHUB_TOKEN}"
+      TZ: "${TZ:-Europe/Rome}"
 
     volumes:
       - ./data:/app/data
       - appstore_cache:/app/cache
-      - /etc/timezone:/etc/timezone:ro
-      - /etc/localtime:/etc/localtime:ro
 
     restart: unless-stopped
 

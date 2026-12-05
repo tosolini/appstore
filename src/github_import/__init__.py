@@ -3,6 +3,7 @@ import logging
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -25,11 +26,64 @@ IMPORT_SOURCE_NAME = "GitHub Imports"
 # Safe (linear-time) image patterns: avoid `[^>]+` / `[^\]]*` which allow
 # `<` / `[` / `(` inside the match and backtrack quadratically on hostile
 # inputs (CodeQL py/polynomial-redos). See dockerhub_import for rationale.
-_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\[\]]*\]\(([^()\s]+)\)")
-_HTML_IMAGE_RE = re.compile(
-    r'<img\b[^<>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\[\]]*)\]\(([^()\s]+)\)")
+_HTML_IMG_TAG_RE = re.compile(r"<img\b([^<>]*)>", re.IGNORECASE)
+_HTML_ATTR_SRC_RE = re.compile(
+    r"""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""", re.IGNORECASE
+)
+_HTML_ATTR_ALT_RE = re.compile(
+    r"""\balt\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE
+)
+_HTML_ATTR_WIDTH_RE = re.compile(
+    r"""\bwidth\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+))""", re.IGNORECASE
+)
+_HTML_ATTR_HEIGHT_RE = re.compile(
+    r"""\bheight\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+))""", re.IGNORECASE
 )
 _MAX_SCAN_CHARS = 50000
+_MAX_PROBE_CANDIDATES = 15
+_MAX_PROBE_BYTES = 65536
+_PROBE_TIMEOUT_SECONDS = 3
+
+_IGNORED_IMAGE_FRAGMENTS = (
+    "shields.io",
+    "badgen.net",
+    "codecov.io",
+    "coveralls.io",
+    "star-history",
+    "contrib.rocks",
+    "opencollective.com",
+    "buymeacoffee.com",
+    "ko-fi.com",
+    "patreon.com",
+    "run-button",
+    "railway.com/button",
+    "vercel.com/button",
+    "deploy-to-",
+    "badge.svg",
+    "/badge",
+)
+
+_LOGO_SUBSTRINGS = (
+    "logo",
+    "favicon",
+    "avatar",
+    "badge",
+    "wordmark",
+    "emblem",
+    "sponsor",
+    "buymeacoffee",
+)
+_LOGO_TOKENS = {"icon", "icons", "button", "logo", "badge", "avatar"}
+_SCREENSHOT_SUBSTRINGS = (
+    "screenshot",
+    "preview",
+    "dashboard",
+    "showcase",
+    "interface",
+    "overview",
+)
+_SCREENSHOT_TOKENS = {"screen", "demo", "ui", "screenshot", "preview", "dashboard"}
 
 
 class GitHubImportError(ValueError):
@@ -95,9 +149,12 @@ class GitHubAppImporter:
                 raise GitHubImportError("No docker-compose file or Dockerfile found")
 
             readme_content = read_file(readme_path) if readme_path else ""
-            readme_images = self._extract_readme_images(readme_content, owner, repo, default_branch, readme_path)
+            readme_candidates = self._extract_readme_image_candidates(
+                readme_content, owner, repo, default_branch, readme_path
+            )
+            readme_images = self._rank_readme_screenshots(readme_candidates)
             tree_images = self._extract_tree_images(file_paths, owner, repo, default_branch)
-            image_links = self._merge_image_candidates(readme_images, tree_images)
+            image_links = self._merge_image_candidates(readme_images, tree_images, readme_candidates)
 
             metadata = self._build_metadata(repository_url, repo_meta, image_links)
 
@@ -541,6 +598,64 @@ class GitHubAppImporter:
         return sorted(candidates, key=score)[0]
 
     @staticmethod
+    def _extract_readme_image_candidates(
+        readme_content: str,
+        owner: str,
+        repo: str,
+        branch: str,
+        readme_path: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        if not readme_content:
+            return []
+
+        text = readme_content[:_MAX_SCAN_CHARS]
+        base_dir = ""
+        if readme_path and "/" in readme_path:
+            base_dir = readme_path.rsplit("/", 1)[0]
+
+        raw_matches: List[Tuple[int, str, str, Optional[int], Optional[int]]] = []
+        for match in _MARKDOWN_IMAGE_RE.finditer(text):
+            raw_matches.append((match.start(), match.group(2), match.group(1).strip(), None, None))
+
+        for match in _HTML_IMG_TAG_RE.finditer(text):
+            attrs = match.group(1)
+            src_match = _HTML_ATTR_SRC_RE.search(attrs)
+            if not src_match:
+                continue
+            src = next((g for g in src_match.groups() if g is not None), "")
+            alt_match = _HTML_ATTR_ALT_RE.search(attrs)
+            alt = next((g for g in alt_match.groups() if g is not None), "").strip() if alt_match else ""
+            width_match = _HTML_ATTR_WIDTH_RE.search(attrs)
+            width = int(next(g for g in width_match.groups() if g is not None)) if width_match else None
+            height_match = _HTML_ATTR_HEIGHT_RE.search(attrs)
+            height = int(next(g for g in height_match.groups() if g is not None)) if height_match else None
+            raw_matches.append((match.start(), src, alt, width, height))
+
+        raw_matches.sort(key=lambda item: item[0])
+
+        candidates: List[Dict[str, Any]] = []
+        seen_urls: Set[str] = set()
+        for index, (_, image_url, alt, width, height) in enumerate(raw_matches):
+            cleaned = GitHubAppImporter._normalize_asset_url(image_url, owner, repo, branch, base_dir)
+            if not cleaned or cleaned in seen_urls:
+                continue
+            lowered = cleaned.lower()
+            if any(fragment in lowered for fragment in _IGNORED_IMAGE_FRAGMENTS):
+                continue
+            seen_urls.add(cleaned)
+            candidates.append(
+                {
+                    "url": cleaned,
+                    "alt": alt,
+                    "width": width,
+                    "height": height,
+                    "index": index,
+                }
+            )
+
+        return candidates
+
+    @staticmethod
     def _extract_readme_images(
         readme_content: str,
         owner: str,
@@ -548,35 +663,205 @@ class GitHubAppImporter:
         branch: str,
         readme_path: Optional[str],
     ) -> List[str]:
-        if not readme_content:
+        candidates = GitHubAppImporter._extract_readme_image_candidates(
+            readme_content, owner, repo, branch, readme_path
+        )
+        return [item["url"] for item in candidates]
+
+    @staticmethod
+    def _is_logo_candidate(url: str, alt: str = "") -> bool:
+        path = urlparse(url).path.lower()
+        combined = f"{path} {alt.lower()}"
+        if any(sub in combined for sub in _LOGO_SUBSTRINGS):
+            return True
+        tokens = set(re.split(r"[^a-z0-9]+", combined))
+        return bool(tokens & _LOGO_TOKENS)
+
+    @staticmethod
+    def _has_screenshot_keyword(url: str, alt: str = "") -> bool:
+        path = urlparse(url).path.lower()
+        combined = f"{path} {alt.lower()}"
+        if any(sub in combined for sub in _SCREENSHOT_SUBSTRINGS):
+            return True
+        tokens = set(re.split(r"[^a-z0-9]+", combined))
+        return bool(tokens & _SCREENSHOT_TOKENS)
+
+    @staticmethod
+    def _parse_image_dimensions(data: bytes, content_type: str = "") -> Optional[Tuple[int, int]]:
+        if not data:
+            return None
+
+        # PNG
+        if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+            width, height = struct.unpack(">II", data[16:24])
+            if width > 0 and height > 0:
+                return width, height
+
+        # GIF
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            width, height = struct.unpack("<HH", data[6:10])
+            if width > 0 and height > 0:
+                return width, height
+
+        # WebP
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+            chunk = data[12:16]
+            if chunk == b"VP8 ":
+                width, height = struct.unpack("<HH", data[26:30])
+                width &= 0x3FFF
+                height &= 0x3FFF
+                if width > 0 and height > 0:
+                    return width, height
+            elif chunk == b"VP8L" and len(data) >= 25:
+                b0, b1, b2, b3 = data[21:25]
+                width = 1 + (((b1 & 0x3F) << 8) | b0)
+                height = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                if width > 0 and height > 0:
+                    return width, height
+            elif chunk == b"VP8X":
+                width = 1 + int.from_bytes(data[24:27], "little")
+                height = 1 + int.from_bytes(data[27:30], "little")
+                if width > 0 and height > 0:
+                    return width, height
+
+        # JPEG
+        if data.startswith(b"\xff\xd8"):
+            pos = 2
+            length = len(data)
+            while pos + 4 <= length:
+                if data[pos] != 0xFF:
+                    pos += 1
+                    continue
+                while pos < length and data[pos] == 0xFF:
+                    pos += 1
+                if pos >= length:
+                    break
+                marker = data[pos]
+                pos += 1
+                if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if pos + 2 > length:
+                    break
+                seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+                if seg_len < 2:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if pos + 7 <= length:
+                        height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                        if width > 0 and height > 0:
+                            return width, height
+                    break
+                pos += seg_len
+
+        # SVG
+        if "svg" in content_type.lower() or b"<svg" in data[:1024].lower():
+            head = data[:2048].decode("utf-8", errors="ignore")
+            vb_match = re.search(
+                r'viewBox\s*=\s*["\']\s*[-0-9.]+\s+[-0-9.]+\s+([0-9.]+)\s+([0-9.]+)\s*["\']',
+                head,
+                re.IGNORECASE,
+            )
+            if vb_match:
+                w = int(float(vb_match.group(1)))
+                h = int(float(vb_match.group(2)))
+                if w > 0 and h > 0:
+                    return w, h
+            w_match = _HTML_ATTR_WIDTH_RE.search(head)
+            h_match = _HTML_ATTR_HEIGHT_RE.search(head)
+            if w_match and h_match:
+                w = int(next(g for g in w_match.groups() if g is not None))
+                h = int(next(g for g in h_match.groups() if g is not None))
+                if w > 0 and h > 0:
+                    return w, h
+
+        return None
+
+    def _probe_image_dimensions(self, url: str) -> Optional[Tuple[int, int]]:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        if host and host not in {"raw.githubusercontent.com", "github.com", "githubusercontent.com"} and not host.endswith(".githubusercontent.com"):
+            return None
+
+        try:
+            response = self.session.get(
+                url,
+                headers={"Range": f"bytes=0-{_MAX_PROBE_BYTES - 1}"},
+                stream=True,
+                timeout=_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            return None
+
+        try:
+            if response.status_code not in (200, 206):
+                return None
+            content_type = response.headers.get("Content-Type", "")
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= _MAX_PROBE_BYTES:
+                    break
+            data = b"".join(chunks)[:_MAX_PROBE_BYTES]
+            return self._parse_image_dimensions(data, content_type)
+        except Exception:
+            return None
+        finally:
+            response.close()
+
+    def _rank_readme_screenshots(self, candidates: List[Dict[str, Any]]) -> List[str]:
+        if not candidates:
             return []
 
-        text = readme_content[:_MAX_SCAN_CHARS]
-        markdown_images = _MARKDOWN_IMAGE_RE.findall(text)
-        html_images = _HTML_IMAGE_RE.findall(text)
-        base_dir = ""
-        if readme_path and "/" in readme_path:
-            base_dir = readme_path.rsplit("/", 1)[0]
+        probed_count = 0
+        scored: List[Tuple[float, str]] = []
 
-        normalized = []
-        ignored_fragments = (
-            "shields.io",
-            "badge",
-            "star-history",
-            "contrib.rocks",
-            "run-button",
-            "railway.com/button",
-        )
-        for image_url in markdown_images + html_images:
-            cleaned = GitHubAppImporter._normalize_asset_url(image_url, owner, repo, branch, base_dir)
-            if not cleaned:
-                continue
-            lowered = cleaned.lower()
-            if any(fragment in lowered for fragment in ignored_fragments):
-                continue
-            normalized.append(cleaned)
+        for item in candidates:
+            url = item["url"]
+            alt = item.get("alt") or ""
+            lower_path = urlparse(url).path.lower()
+            is_svg_or_ico = lower_path.endswith((".svg", ".ico"))
+            is_logo = self._is_logo_candidate(url, alt)
 
-        return list(dict.fromkeys(normalized))
+            width = item.get("width")
+            height = item.get("height")
+            if (width is None or height is None) and not is_svg_or_ico and not is_logo and probed_count < _MAX_PROBE_CANDIDATES:
+                probed_count += 1
+                dims = self._probe_image_dimensions(url)
+                if dims:
+                    width, height = dims
+
+            if is_svg_or_ico or is_logo:
+                continue
+
+            if width and height:
+                area = width * height
+                aspect = width / max(height, 1)
+                if width < 300 or height < 150 or area < 60_000:
+                    continue
+                if aspect > 6.0 or aspect < 0.33:
+                    continue
+                score = min(area, 2_500_000) / 10_000.0
+                if 1.1 <= aspect <= 2.8:
+                    score += 25.0
+            else:
+                score = 10.0
+
+            if self._has_screenshot_keyword(url, alt):
+                score += 20.0
+            if lower_path.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                score += 5.0
+
+            score -= 0.01 * item.get("index", 0)
+            scored.append((score, url))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [url for _, url in scored]
 
     @staticmethod
     def _extract_tree_images(
@@ -617,11 +902,44 @@ class GitHubAppImporter:
         return [url for _, url in sorted(candidates, key=lambda item: (item[0], item[1]))[:8]]
 
     @staticmethod
-    def _merge_image_candidates(readme_images: List[str], tree_images: List[str]) -> List[str]:
-        merged = []
-        for image_url in tree_images + readme_images:
+    def _merge_image_candidates(
+        readme_images: List[str],
+        tree_images: List[str],
+        readme_candidates: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[str]:
+        merged: List[str] = []
+
+        # Pick an icon/logo candidate first so index 0 stays suitable for app.icon
+        # when available (matching existing behavior for repos with logos or no README images).
+        icon_url: Optional[str] = None
+        for url in tree_images:
+            if GitHubAppImporter._is_logo_candidate(url):
+                icon_url = url
+                break
+        if not icon_url and readme_candidates:
+            for item in readme_candidates:
+                if GitHubAppImporter._is_logo_candidate(item["url"], item.get("alt") or ""):
+                    icon_url = item["url"]
+                    break
+        if not icon_url and tree_images and not readme_images:
+            icon_url = tree_images[0]
+
+        if icon_url:
+            merged.append(icon_url)
+
+        for image_url in readme_images:
             if image_url not in merged:
                 merged.append(image_url)
+
+        for image_url in tree_images:
+            if image_url not in merged:
+                merged.append(image_url)
+
+        if readme_candidates and len(merged) <= (1 if icon_url else 0):
+            for item in readme_candidates:
+                if item["url"] not in merged:
+                    merged.append(item["url"])
+
         return merged
 
     @staticmethod

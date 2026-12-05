@@ -1,6 +1,6 @@
 # Container AppStore Bridge
 
-**v1.1.9** — A Docker app store with dual-backend support, resilient GitHub **and Docker Hub** app importing, full backup/restore, a tabbed imports management page, a "New apps" page with version snapshots, and a premium dark-first UI.
+**v1.1.10** — A Docker app store with dual-backend support, resilient GitHub **and Docker Hub** app importing, full backup/restore, a tabbed imports management page, a "New apps" page with version snapshots, and a premium dark-first UI.
 
 Browse and deploy containerized applications from CasaOS-compatible app stores (or any custom Git repository) to your chosen container management platform.
 
@@ -135,7 +135,7 @@ docker compose up -d --build
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
-The production compose pulls the published image from GitHub Container Registry instead of building locally. It is pinned to the immutable `v1.1.8` tag, so the deployed image is exactly the one that was built and tested.
+The production compose pulls the published image from GitHub Container Registry instead of building locally. It is pinned to the immutable `v1.1.10` tag, so the deployed image is exactly the one that was built and tested.
 
 Two different CI triggers produce the tags:
 
@@ -265,6 +265,12 @@ curl -X POST http://localhost:8888/api/imports/dockerhub \
 ```
 
 If the image description documents a compose stack, it is reused as-is; otherwise a single-service stack is generated for the image (`latest` tag) with ports detected from the image itself.
+
+## Release notes — v1.1.10 (README screenshot ranking & macOS Docker fix)
+
+- **GitHub README image selection:** improved `GitHubAppImporter` to parse Markdown and HTML `<img>` metadata (`alt`, `width`, `height`), probe binary image headers (PNG, GIF, WebP, JPEG, SVG) via `Range` requests, filter out logos, icons, badges, SVGs and tiny images, and rank app screenshots by dimensions (`width × height`) while preserving logo/tree fallback when a README has no images.
+- **Development Docker Compose:** replaced Linux-only `/etc/timezone` and `/etc/localtime` bind mounts in `docker-compose.yml` with `TZ: "${TZ:-Europe/Rome}"` to fix container startup on macOS.
+- **Version alignment:** `frontend/package.json`, `frontend/package-lock.json`, backend `/health` + FastAPI version, `docker-compose.prod.yml`, and `.env.example` are all pinned to **1.1.10**.
 
 ## Release notes — v1.1.8 (updated curated apps)
 

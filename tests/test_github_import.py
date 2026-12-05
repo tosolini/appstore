@@ -595,3 +595,108 @@ def test_bundled_backup_seeds_merges_and_skips_when_current(tmp_path, monkeypatc
     assert state.generated_at == "2026-02-01T00:00:00"
     assert set(main.git_sync.imported_apps) == {"github-example-a", "github-example-b"}
     session.close()
+
+
+def test_readme_images_rank_by_dimensions_and_exclude_logos():
+    readme = """
+    ![Project Logo](docs/logo.png)
+    ![Build](https://img.shields.io/badge/build-passing-green)
+    <img src="docs/small.png" width="120" height="120" alt="Tiny">
+    <img src="docs/medium.png" width="640" height="480" alt="Settings">
+    <img src="docs/large.png" width="1440" height="900" alt="Dashboard">
+    ![App Icon](assets/icon.svg)
+    """
+    importer = GitHubAppImporter()
+    candidates = importer._extract_readme_image_candidates(
+        readme, "acme", "demo", "main", "README.md"
+    )
+    ranked = importer._rank_readme_screenshots(candidates)
+
+    assert ranked == [
+        "https://raw.githubusercontent.com/acme/demo/main/docs/large.png",
+        "https://raw.githubusercontent.com/acme/demo/main/docs/medium.png",
+    ]
+
+
+def test_parse_image_dimensions_binary_headers():
+    import struct
+
+    # PNG 1920x1080
+    png_data = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", 1920, 1080) + b"\x08\x02\x00\x00\x00"
+    assert GitHubAppImporter._parse_image_dimensions(png_data) == (1920, 1080)
+
+    # GIF 800x600
+    gif_data = b"GIF89a" + struct.pack("<HH", 800, 600)
+    assert GitHubAppImporter._parse_image_dimensions(gif_data) == (800, 600)
+
+    # WebP VP8 1024x768
+    webp_data = b"RIFF\x00\x00\x00\x00WEBPVP8 \x00\x00\x00\x00" + b"\x00" * 6 + struct.pack("<HH", 1024, 768)
+    assert GitHubAppImporter._parse_image_dimensions(webp_data) == (1024, 768)
+
+    # JPEG SOF0 1280x720
+    jpeg_data = b"\xff\xd8\xff\xc0\x00\x0b\x08" + struct.pack(">HH", 720, 1280) + b"\x03\x01\x11\x00"
+    assert GitHubAppImporter._parse_image_dimensions(jpeg_data) == (1280, 720)
+
+
+def test_probe_image_dimensions_ranks_markdown_images_with_fallback():
+    import struct
+
+    def _png(w, h):
+        return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {"Content-Type": "image/png"}
+
+        def iter_content(self, chunk_size=16384):
+            if self._payload:
+                yield self._payload
+
+        def close(self):
+            pass
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **kwargs):
+            if "wide.png" in url:
+                return FakeResp(206, _png(1280, 720))
+            if "smaller.png" in url:
+                return FakeResp(206, _png(500, 400))
+            return FakeResp(404, b"")
+
+    importer = GitHubAppImporter(session=FakeSession())
+    readme = """
+    ![Smaller](docs/smaller.png)
+    ![Offline](docs/offline.png)
+    ![Wide](docs/wide.png)
+    """
+    candidates = importer._extract_readme_image_candidates(
+        readme, "acme", "demo", "main", "README.md"
+    )
+    ranked = importer._rank_readme_screenshots(candidates)
+
+    assert ranked[0] == "https://raw.githubusercontent.com/acme/demo/main/docs/wide.png"
+    assert ranked[1] == "https://raw.githubusercontent.com/acme/demo/main/docs/smaller.png"
+    assert "https://raw.githubusercontent.com/acme/demo/main/docs/offline.png" in ranked
+
+
+def test_merge_image_candidates_keeps_logo_icon_and_fallback():
+    readme_candidates = [
+        {"url": "https://raw.githubusercontent.com/acme/demo/main/logo.png", "alt": "Logo"},
+        {"url": "https://raw.githubusercontent.com/acme/demo/main/shot1.png", "alt": "UI"},
+    ]
+    readme_images = ["https://raw.githubusercontent.com/acme/demo/main/shot1.png"]
+    tree_images = ["https://raw.githubusercontent.com/acme/demo/main/assets/logo.png"]
+
+    merged = GitHubAppImporter._merge_image_candidates(readme_images, tree_images, readme_candidates)
+    assert merged == [
+        "https://raw.githubusercontent.com/acme/demo/main/assets/logo.png",
+        "https://raw.githubusercontent.com/acme/demo/main/shot1.png",
+    ]
+
+    # When README has no images, logo from tree_images is kept as icon
+    merged_no_readme = GitHubAppImporter._merge_image_candidates([], tree_images, [])
+    assert merged_no_readme == ["https://raw.githubusercontent.com/acme/demo/main/assets/logo.png"]

@@ -97,18 +97,18 @@
       </section>
 
       <div v-if="lightboxOpen" class="lightbox-overlay" @click="closeLightbox">
+        <button class="lightbox-close" @click.stop="closeLightbox" aria-label="Close">✕</button>
+        <button class="lightbox-prev" @click.stop="prevImage" v-if="currentImageIndex > 0" aria-label="Previous">❮</button>
         <div class="lightbox-content" @click.stop>
-          <button class="lightbox-close" @click="closeLightbox" aria-label="Close">✕</button>
-          <button class="lightbox-prev" @click="prevImage" v-if="currentImageIndex > 0" aria-label="Previous">❮</button>
           <img
             :src="app.screenshot_links[currentImageIndex]"
             :alt="`Screenshot ${currentImageIndex + 1}`"
             class="lightbox-image"
             v-img-fallback
           >
-          <button class="lightbox-next" @click="nextImage" v-if="currentImageIndex < app.screenshot_links.length - 1" aria-label="Next">❯</button>
-          <div class="lightbox-counter">{{ currentImageIndex + 1 }} / {{ app.screenshot_links.length }}</div>
         </div>
+        <button class="lightbox-next" @click.stop="nextImage" v-if="currentImageIndex < app.screenshot_links.length - 1" aria-label="Next">❯</button>
+        <div class="lightbox-counter" @click.stop>{{ currentImageIndex + 1 }} / {{ app.screenshot_links.length }}</div>
       </div>
 
       <div class="detail-layout">
@@ -790,20 +790,43 @@ export default {
 
 /* ---------- Lightbox ---------- */
 .lightbox-overlay {
+  --lb-overlay-bg: rgba(5, 8, 15, 0.92);
+  --lb-control-bg: rgba(255, 255, 255, 0.12);
+  --lb-control-bg-hover: rgba(255, 255, 255, 0.24);
+  --lb-control-border: rgba(255, 255, 255, 0.22);
+  --lb-control-border-hover: rgba(255, 255, 255, 0.42);
+  --lb-control-color: #f8fafc;
+  --lb-control-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --lb-image-shadow: 0 30px 80px rgba(0, 0, 0, 0.65);
+
   position: fixed;
   inset: 0;
-  background: rgba(3, 6, 14, 0.94);
+  background: var(--lb-overlay-bg);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 4.5rem 5.5rem;
   z-index: 9999;
   animation: fadeIn 220ms ease;
 }
 
+:global([data-theme="light"]) .lightbox-overlay {
+  --lb-overlay-bg: rgba(238, 240, 247, 0.88);
+  --lb-control-bg: rgba(255, 255, 255, 0.78);
+  --lb-control-bg-hover: rgba(255, 255, 255, 0.96);
+  --lb-control-border: rgba(16, 24, 40, 0.14);
+  --lb-control-border-hover: rgba(16, 24, 40, 0.28);
+  --lb-control-color: #101828;
+  --lb-control-shadow: 0 8px 24px rgba(16, 24, 40, 0.14);
+  --lb-image-shadow: 0 24px 60px rgba(16, 24, 40, 0.2);
+}
+
 .lightbox-content {
   position: relative;
-  max-width: 90vw;
-  max-height: 90vh;
+  max-width: 100%;
+  max-height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -811,32 +834,33 @@ export default {
 }
 
 .lightbox-image {
-  max-width: 85vw;
-  max-height: 85vh;
+  max-width: calc(100vw - 11rem);
+  max-height: calc(100vh - 9rem);
   object-fit: contain;
   border-radius: var(--radius-md);
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+  box-shadow: var(--lb-image-shadow);
 }
 
 .lightbox-close,
 .lightbox-prev,
 .lightbox-next {
-  position: absolute;
+  position: fixed;
   display: grid;
   place-items: center;
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #fff;
+  background: var(--lb-control-bg);
+  border: 1px solid var(--lb-control-border);
+  color: var(--lb-control-color);
+  box-shadow: var(--lb-control-shadow);
   cursor: pointer;
   z-index: 10001;
   transition: all var(--transition-fast);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 
 .lightbox-close {
-  top: 20px;
-  right: 20px;
+  top: 24px;
+  right: 24px;
   width: 46px;
   height: 46px;
   border-radius: 50%;
@@ -847,40 +871,79 @@ export default {
 .lightbox-next {
   top: 50%;
   transform: translateY(-50%);
-  width: 50px;
-  height: 50px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
-  font-size: 1.2rem;
+  font-size: 1.25rem;
 }
 
 .lightbox-close:hover,
 .lightbox-prev:hover,
 .lightbox-next:hover {
-  background: rgba(255, 255, 255, 0.22);
-  border-color: rgba(255, 255, 255, 0.4);
+  background: var(--lb-control-bg-hover);
+  border-color: var(--lb-control-border-hover);
+}
+
+.lightbox-close:hover {
+  transform: scale(1.06);
 }
 
 .lightbox-prev:hover,
 .lightbox-next:hover {
-  transform: translateY(-50%) scale(1.1);
+  transform: translateY(-50%) scale(1.08);
 }
 
-.lightbox-prev { left: 20px; }
-.lightbox-next { right: 20px; }
+.lightbox-prev { left: 24px; }
+.lightbox-next { right: 24px; }
 
 .lightbox-counter {
-  position: absolute;
-  bottom: 20px;
+  position: fixed;
+  bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
-  padding: 0.4rem 0.9rem;
+  background: var(--lb-control-bg);
+  color: var(--lb-control-color);
+  padding: 0.4rem 0.95rem;
   border-radius: var(--radius-pill);
   font-size: 0.85rem;
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-weight: 600;
+  box-shadow: var(--lb-control-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  border: 1px solid var(--lb-control-border);
+  z-index: 10001;
+}
+
+@media (max-width: 640px) {
+  .lightbox-overlay {
+    padding: 4rem 1rem;
+  }
+
+  .lightbox-image {
+    max-width: calc(100vw - 2rem);
+    max-height: calc(100vh - 8rem);
+  }
+
+  .lightbox-close {
+    top: 14px;
+    right: 14px;
+    width: 40px;
+    height: 40px;
+  }
+
+  .lightbox-prev,
+  .lightbox-next {
+    width: 42px;
+    height: 42px;
+    font-size: 1.05rem;
+  }
+
+  .lightbox-prev { left: 12px; }
+  .lightbox-next { right: 12px; }
+
+  .lightbox-counter {
+    bottom: 14px;
+  }
 }
 
 /* ---------- Layout ---------- */

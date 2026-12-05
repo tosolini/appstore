@@ -700,3 +700,170 @@ def test_merge_image_candidates_keeps_logo_icon_and_fallback():
     # When README has no images, logo from tree_images is kept as icon
     merged_no_readme = GitHubAppImporter._merge_image_candidates([], tree_images, [])
     assert merged_no_readme == ["https://raw.githubusercontent.com/acme/demo/main/assets/logo.png"]
+
+
+def test_check_repository_status_ok_and_404_via_web_head():
+    class HeadSession:
+        def __init__(self, status_by_url):
+            self.headers = {}
+            self.status_by_url = status_by_url
+
+        def head(self, url, **kwargs):
+            return FakeResponse(status_code=self.status_by_url[url])
+
+    session = HeadSession({
+        "https://github.com/acme/alive": 200,
+        "https://github.com/acme/gone": 404,
+    })
+    importer = GitHubAppImporter(session=session)
+
+    assert importer.check_repository_status("https://github.com/acme/alive") == {
+        "status": "ok",
+        "http_status": 200,
+        "error": None,
+    }
+    res_404 = importer.check_repository_status("https://github.com/acme/gone")
+    assert res_404["status"] == "not_found"
+    assert res_404["http_status"] == 404
+
+
+def test_check_repository_status_rate_limit_fallback_and_network_error():
+    import requests as req_lib
+
+    class FallbackSession:
+        def __init__(self):
+            self.headers = {"Authorization": "Bearer test-token"}
+
+        def get(self, url, **kwargs):
+            if "api.github.com" in url:
+                return FakeResponse(status_code=403)
+            raise AssertionError(f"Unexpected GET {url}")
+
+        def head(self, url, **kwargs):
+            return FakeResponse(status_code=200)
+
+    importer = GitHubAppImporter(session=FallbackSession())
+    assert importer.check_repository_status("https://github.com/acme/demo") == {
+        "status": "ok",
+        "http_status": 200,
+        "error": None,
+    }
+
+    class FailingSession:
+        headers = {}
+
+        def head(self, url, **kwargs):
+            raise req_lib.Timeout("timed out")
+
+    failing_importer = GitHubAppImporter(session=FailingSession())
+    res_err = failing_importer.check_repository_status("https://github.com/acme/slow")
+    assert res_err["status"] == "error"
+    assert res_err["http_status"] is None
+    assert "timed out" in res_err["error"]
+
+
+def test_github_404_endpoints_flow(monkeypatch):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.pool import StaticPool
+    import src.main as main_mod
+    from src.db import get_db
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    # Seed two GitHub apps and one Docker Hub app (which must be ignored by 404 checks)
+    db = TestingSessionLocal()
+    for idx, (url, repo_name, app_id, title) in enumerate([
+        ("https://github.com/acme/alive", "acme/alive", "github-acme-alive", "Alive App"),
+        ("https://github.com/acme/gone", "acme/gone", "github-acme-gone", "Gone App"),
+        ("https://hub.docker.com/r/library/nginx", "library/nginx", "dockerhub-library-nginx", "Nginx"),
+    ], start=1):
+        app_obj = App(
+            app_id=app_id,
+            title=title,
+            description="Test",
+            main_service="app",
+            compose_content="services:\n  app:\n    image: alpine\n",
+            repository_source="GitHub Imports",
+            source_url=url,
+        )
+        db.add(
+            GitHubImportedApp(
+                id=idx,
+                source_url=url,
+                repo_full_name=repo_name,
+                app_id=app_id,
+                enabled=True,
+                payload_json=serialize_imported_app(app_obj),
+            )
+        )
+    db.commit()
+    db.close()
+
+    def fake_check(source_url: str) -> dict:
+        if "gone" in source_url:
+            return {"status": "not_found", "http_status": 404, "error": "Repository not found (404)"}
+        return {"status": "ok", "http_status": 200, "error": None}
+
+    monkeypatch.setattr(main_mod, "_check_single_github_repo", fake_check)
+    main_mod.app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        with TestClient(main_mod.app) as client:
+            check_resp = client.post("/api/imports/github/check-404")
+            assert check_resp.status_code == 200
+            check_data = check_resp.json()
+            assert check_data["checked"] == 2
+            assert check_data["ok"] == 1
+            assert check_data["not_found"] == 1
+            assert check_data["errors"] == 0
+            assert len(check_data["apps"]) == 1
+            assert check_data["apps"][0]["app_id"] == "github-acme-gone"
+
+            list_resp = client.get("/api/imports/github/not-found")
+            assert list_resp.status_code == 200
+            list_data = list_resp.json()
+            assert list_data["total"] == 1
+            assert list_data["total_github_imports"] == 2
+            assert list_data["apps"][0]["repo_status"] == "not_found"
+
+            recheck_resp = client.post("/api/imports/github/2/check-404")
+            assert recheck_resp.status_code == 200
+            assert recheck_resp.json()["import"]["repo_status"] == "not_found"
+
+            del_all_resp = client.delete("/api/imports/github/not-found")
+            assert del_all_resp.status_code == 200
+            assert del_all_resp.json()["deleted"] == 1
+            assert del_all_resp.json()["deleted_app_ids"] == ["github-acme-gone"]
+
+            after_resp = client.get("/api/imports/github/not-found")
+            assert after_resp.status_code == 200
+            assert after_resp.json()["total"] == 0
+
+            stream_resp = client.post("/api/imports/github/check-404/stream")
+            assert stream_resp.status_code == 200
+            events = [
+                json.loads(line)
+                for line in stream_resp.text.strip().splitlines()
+                if line.strip()
+            ]
+            assert events[0]["type"] == "start"
+            assert events[0]["total"] == 1
+            assert events[-1]["type"] == "done"
+            assert events[-1]["checked"] == 1
+            assert events[-1]["ok"] == 1
+            assert events[-1]["not_found"] == 0
+    finally:
+        main_mod.app.dependency_overrides.clear()

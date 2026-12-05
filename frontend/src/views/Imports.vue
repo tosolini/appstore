@@ -14,6 +14,15 @@
         </svg>
         Docker Hub
       </router-link>
+      <router-link to="/imports/not-found" class="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        404 Check
+        <span v-if="notFoundCount > 0" class="tab-badge">{{ notFoundCount }}</span>
+      </router-link>
     </nav>
 
     <router-view />
@@ -21,8 +30,37 @@
 </template>
 
 <script>
+import axios from 'axios'
+
 export default {
-  name: 'Imports'
+  name: 'Imports',
+  data() {
+    return {
+      notFoundCount: 0
+    }
+  },
+  mounted() {
+    this.loadNotFoundCount()
+    window.addEventListener('github-404-updated', this.handleCountUpdated)
+  },
+  beforeUnmount() {
+    window.removeEventListener('github-404-updated', this.handleCountUpdated)
+  },
+  methods: {
+    async loadNotFoundCount() {
+      try {
+        const { data } = await axios.get('/api/imports/github/not-found')
+        this.notFoundCount = data.total || 0
+      } catch (e) {
+        console.error('Error loading 404 count:', e)
+      }
+    },
+    handleCountUpdated(event) {
+      if (event?.detail && typeof event.detail.count === 'number') {
+        this.notFoundCount = event.detail.count
+      }
+    }
+  }
 }
 </script>
 
@@ -62,5 +100,20 @@ export default {
   color: #fff;
   background: linear-gradient(135deg, var(--color-primary), var(--color-primary-dark));
   box-shadow: var(--glow-primary);
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.35rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-danger, #ef4444);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 800;
+  line-height: 1;
 }
 </style>

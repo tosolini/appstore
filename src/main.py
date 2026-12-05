@@ -4,11 +4,12 @@ import io
 import logging
 import tarfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Depends, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -62,7 +63,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Container AppStore API",
     description="API bridge for managing and deploying container apps via Portainer or Arcane",
-    version="1.1.11"
+    version="1.1.12"
 )
 
 # CORS
@@ -541,7 +542,7 @@ async def startup_event():
     """Startup: initialize components and scheduler"""
     global git_sync, portainer_client, arcane_client, scheduler, active_backend
     
-    logger.info("Starting AppStore Bridge API v1.1.11...")
+    logger.info("Starting AppStore Bridge API v1.1.12...")
     
     # Initialize database
     init_db()
@@ -718,7 +719,7 @@ async def health_check() -> dict:
     return {
         "status": "ok" if overall_ok else "degraded",
         "service": "AppStore Bridge API",
-        "version": "1.1.11",
+        "version": "1.1.12",
         "active_backend": active_backend,
         "portainer_connected": portainer_ok,
         "arcane_connected": arcane_ok,
@@ -1506,6 +1507,10 @@ def _serialize_import_record(record: GitHubImportedApp) -> dict:
         "compatible_with_host": app.compatible_with_host,
         "compatibility_status": app.compatibility_status,
         "compatibility_warning": app.compatibility_warning,
+        "repo_status": record.repo_status,
+        "last_check_status_code": record.last_check_status_code,
+        "last_check_error": record.last_check_error,
+        "last_checked_at": record.last_checked_at.isoformat() if record.last_checked_at else None,
         "last_imported_at": record.last_imported_at.isoformat() if record.last_imported_at else None,
     }
 
@@ -1551,6 +1556,240 @@ def _do_resync_github_import(record: GitHubImportedApp, db: Session) -> dict:
     }
 
 
+def _check_single_github_repo(source_url: str) -> dict:
+    """Thread-safe wrapper creating a per-thread GitHubAppImporter session."""
+    importer = GitHubAppImporter()
+    return importer.check_repository_status(source_url)
+
+
+@app.get("/api/imports/github/not-found")
+async def list_github_not_found_imports(db: Session = Depends(get_db)) -> dict:
+    """List persisted GitHub-imported apps whose repository returned 404."""
+    records = load_persisted_imported_apps(db)
+    github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
+    not_found_records = [r for r in github_records if r.repo_status == "not_found"]
+    checked_dates = [r.last_checked_at for r in github_records if r.last_checked_at is not None]
+    latest_checked = max(checked_dates) if checked_dates else None
+
+    return {
+        "total": len(not_found_records),
+        "total_github_imports": len(github_records),
+        "last_checked_at": latest_checked.isoformat() if latest_checked else None,
+        "apps": [_serialize_import_record(record) for record in not_found_records],
+    }
+
+
+@app.post("/api/imports/github/check-404")
+async def check_github_imports_404(db: Session = Depends(get_db)) -> dict:
+    """Manually check all persisted GitHub repositories for HTTP 404."""
+    records = load_persisted_imported_apps(db)
+    github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
+    checked_at = datetime.utcnow()
+
+    results_by_id: Dict[int, dict] = {}
+    if github_records:
+        max_workers = min(6, len(github_records))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_id = {
+                executor.submit(_check_single_github_repo, record.source_url): record.id
+                for record in github_records
+            }
+            for future in as_completed(future_to_id):
+                record_id = future_to_id[future]
+                try:
+                    results_by_id[record_id] = future.result()
+                except Exception as exc:
+                    logger.warning("404 check failed for import_id=%s: %s", record_id, exc)
+                    results_by_id[record_id] = {
+                        "status": "error",
+                        "http_status": None,
+                        "error": str(exc)[:450],
+                    }
+
+    ok_count = 0
+    error_count = 0
+    not_found_apps = []
+
+    for record in github_records:
+        res = results_by_id.get(record.id, {"status": "error", "http_status": None, "error": "Check skipped"})
+        record.repo_status = res["status"]
+        record.last_check_status_code = res.get("http_status")
+        record.last_check_error = res.get("error")
+        record.last_checked_at = checked_at
+
+        if res["status"] == "ok":
+            ok_count += 1
+        elif res["status"] == "not_found":
+            not_found_apps.append(_serialize_import_record(record))
+        else:
+            error_count += 1
+
+    db.commit()
+
+    return {
+        "checked": len(github_records),
+        "ok": ok_count,
+        "not_found": len(not_found_apps),
+        "errors": error_count,
+        "checked_at": checked_at.isoformat(),
+        "apps": not_found_apps,
+    }
+
+
+@app.post("/api/imports/github/check-404/stream")
+def check_github_imports_404_stream(db: Session = Depends(get_db)):
+    """Stream NDJSON progress events while checking all GitHub repositories for HTTP 404."""
+    records = load_persisted_imported_apps(db)
+    github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
+    total = len(github_records)
+    checked_at = datetime.utcnow()
+
+    def event_stream():
+        yield json.dumps({"type": "start", "total": total}) + "\n"
+
+        if total == 0:
+            yield json.dumps({
+                "type": "done",
+                "checked": 0,
+                "ok": 0,
+                "not_found": 0,
+                "errors": 0,
+                "checked_at": checked_at.isoformat(),
+                "apps": [],
+            }) + "\n"
+            return
+
+        record_by_id = {record.id: record for record in github_records}
+        results_by_id: Dict[int, dict] = {}
+        checked_count = 0
+        ok_count = 0
+        not_found_count = 0
+        error_count = 0
+
+        max_workers = min(12, total)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_id = {
+                executor.submit(_check_single_github_repo, record.source_url): record.id
+                for record in github_records
+            }
+            for future in as_completed(future_to_id):
+                record_id = future_to_id[future]
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    logger.warning("404 check failed for import_id=%s: %s", record_id, exc)
+                    res = {
+                        "status": "error",
+                        "http_status": None,
+                        "error": str(exc)[:450],
+                    }
+
+                results_by_id[record_id] = res
+                checked_count += 1
+                if res["status"] == "ok":
+                    ok_count += 1
+                elif res["status"] == "not_found":
+                    not_found_count += 1
+                else:
+                    error_count += 1
+
+                if checked_count % 5 == 0 or res["status"] == "not_found" or checked_count == total:
+                    yield json.dumps({
+                        "type": "progress",
+                        "checked": checked_count,
+                        "total": total,
+                        "ok": ok_count,
+                        "not_found": not_found_count,
+                        "errors": error_count,
+                    }) + "\n"
+
+        not_found_apps = []
+        for record in github_records:
+            res = results_by_id.get(record.id, {"status": "error", "http_status": None, "error": "Check skipped"})
+            record.repo_status = res["status"]
+            record.last_check_status_code = res.get("http_status")
+            record.last_check_error = res.get("error")
+            record.last_checked_at = checked_at
+            if res["status"] == "not_found":
+                not_found_apps.append(_serialize_import_record(record))
+
+        db.commit()
+
+        yield json.dumps({
+            "type": "done",
+            "checked": total,
+            "ok": ok_count,
+            "not_found": len(not_found_apps),
+            "errors": error_count,
+            "checked_at": checked_at.isoformat(),
+            "apps": not_found_apps,
+        }) + "\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/imports/github/{import_id}/check-404")
+async def check_single_github_import_404(import_id: int, db: Session = Depends(get_db)) -> dict:
+    """Re-check a single GitHub-imported repository for HTTP 404."""
+    record = db.query(GitHubImportedApp).filter(GitHubImportedApp.id == import_id).first()
+    if not record or is_dockerhub_source_url(record.source_url):
+        raise HTTPException(status_code=404, detail="GitHub imported app not found")
+
+    res = _check_single_github_repo(record.source_url)
+    record.repo_status = res["status"]
+    record.last_check_status_code = res.get("http_status")
+    record.last_check_error = res.get("error")
+    record.last_checked_at = datetime.utcnow()
+    db.commit()
+
+    return {
+        "status": "success",
+        "import": _serialize_import_record(record),
+    }
+
+
+@app.delete("/api/imports/github/not-found")
+async def delete_all_github_not_found_imports(db: Session = Depends(get_db)) -> dict:
+    """Manually delete all persisted GitHub imports currently flagged as 404."""
+    global git_sync
+
+    records = (
+        db.query(GitHubImportedApp)
+        .filter(GitHubImportedApp.repo_status == "not_found")
+        .all()
+    )
+    target_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
+    if not target_records:
+        return {"status": "success", "deleted": 0, "deleted_app_ids": []}
+
+    deleted_app_ids = [r.app_id for r in target_records]
+    db.query(FavoriteApp).filter(FavoriteApp.app_id.in_(deleted_app_ids)).delete(
+        synchronize_session=False
+    )
+    for record in target_records:
+        db.delete(record)
+    db.commit()
+
+    if git_sync:
+        imported_apps = git_sync.imported_apps.copy()
+        for app_id in deleted_app_ids:
+            imported_apps.pop(app_id, None)
+        git_sync.set_imported_apps(imported_apps)
+
+    return {
+        "status": "success",
+        "deleted": len(deleted_app_ids),
+        "deleted_app_ids": deleted_app_ids,
+    }
+
+
 @app.delete("/api/imports/github/{import_id}")
 async def delete_github_import(import_id: int, db: Session = Depends(get_db)) -> dict:
     """Delete a persisted GitHub import."""
@@ -1560,15 +1799,20 @@ async def delete_github_import(import_id: int, db: Session = Depends(get_db)) ->
     if not record:
         raise HTTPException(status_code=404, detail="Imported app not found")
 
+    app_id = record.app_id
+    repo_full_name = record.repo_full_name
+    db.query(FavoriteApp).filter(FavoriteApp.app_id == app_id).delete(
+        synchronize_session=False
+    )
     db.delete(record)
     db.commit()
 
     if git_sync:
         imported_apps = git_sync.imported_apps.copy()
-        imported_apps.pop(record.app_id, None)
+        imported_apps.pop(app_id, None)
         git_sync.set_imported_apps(imported_apps)
 
-    return {"status": "success", "message": f"Deleted import for {record.repo_full_name}"}
+    return {"status": "success", "message": f"Deleted import for {repo_full_name}"}
 
 
 @app.get("/api/imports/dockerhub")

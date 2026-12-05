@@ -143,6 +143,10 @@ class GitHubImportedApp(Base):
     app_id = Column(String(150), unique=True, index=True, nullable=False)
     enabled = Column(Boolean, default=True)
     payload_json = Column(Text, nullable=False)
+    repo_status = Column(String(30), nullable=True, index=True)  # None | "ok" | "not_found" | "error"
+    last_check_status_code = Column(Integer, nullable=True)
+    last_check_error = Column(String(500), nullable=True)
+    last_checked_at = Column(DateTime, nullable=True)
     last_imported_at = Column(DateTime, default=datetime.utcnow)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

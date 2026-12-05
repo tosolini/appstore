@@ -778,10 +778,10 @@ class GitHubAppImporter:
 
     def _probe_image_dimensions(self, url: str) -> Optional[Tuple[int, int]]:
         parsed = urlparse(url)
-        host = parsed.netloc.lower()
+        host = (parsed.hostname or "").lower()
         if parsed.scheme not in {"http", "https"}:
             return None
-        if host and host not in {"raw.githubusercontent.com", "github.com"} and not host.endswith("githubusercontent.com"):
+        if host and host not in {"raw.githubusercontent.com", "github.com", "githubusercontent.com"} and not host.endswith(".githubusercontent.com"):
             return None
 
         try:

@@ -1,6 +1,6 @@
 # Container AppStore Bridge
 
-**v1.1.12** — A Docker app store with dual-backend support, resilient GitHub **and Docker Hub** app importing, full backup/restore, a tabbed imports management page, a "New apps" page with version snapshots, and a premium dark-first UI.
+**v1.2.0** — A Docker app store with dual-backend support, resilient GitHub **and Docker Hub** app importing, full backup/restore, a tabbed imports management page, a "New apps" page with version snapshots, and a premium dark-first UI.
 
 Browse and deploy containerized applications from CasaOS-compatible app stores (or any custom Git repository) to your chosen container management platform.
 
@@ -135,7 +135,7 @@ docker compose up -d --build
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
-The production compose pulls the published image from GitHub Container Registry instead of building locally. It is pinned to the immutable `v1.1.12` tag, so the deployed image is exactly the one that was built and tested.
+The production compose pulls the published image from GitHub Container Registry instead of building locally. It is pinned to the immutable `v1.2.0` tag, so the deployed image is exactly the one that was built and tested.
 
 Two different CI triggers produce the tags:
 
@@ -265,6 +265,14 @@ curl -X POST http://localhost:8888/api/imports/dockerhub \
 ```
 
 If the image description documents a compose stack, it is reused as-is; otherwise a single-service stack is generated for the image (`latest` tag) with ports detected from the image itself.
+
+## Release notes — v1.2.0 (Makefile tests & Trivy scan, screenshot resilience, cleanup)
+
+- **Developer & security tooling (`Makefile`):** added `make test` (runs the Python `pytest` suite inside `appstore-api`), `make scan`, `make scan-fs`, and `make scan-image` using `aquasec/trivy:latest` to check dependencies, secrets, Dockerfile misconfigurations, and container image vulnerabilities.
+- **Screenshot resilience (`frontend/src/views/AppDetail.vue`):** automatically hides broken/unloaded screenshots from both the detail grid and lightbox, adjusting lightbox navigation and closing gracefully if none remain.
+- **Screenshot cleanup (`src/github_import/cleanup_images.py`):** added the `cleanup_images` module invoked by `make cleanup-screenshots` to prune old logos and undersized images from imported app screenshots in SQLite.
+- **Backend modernizations (`src/main.py`, `src/db/models.py`, `src/models/__init__.py`):** migrated FastAPI `on_event` hooks to `lifespan`, SQLAlchemy `declarative_base` to `sqlalchemy.orm`, and Pydantic `class Config` to `ConfigDict`.
+- **Version alignment:** `frontend/package.json`, `frontend/package-lock.json`, backend `/health` + FastAPI version, `docker-compose.prod.yml`, and `.env.example` are all pinned to **1.2.0**.
 
 ## Release notes — v1.1.12 (GitHub 404 check & manual cleanup)
 

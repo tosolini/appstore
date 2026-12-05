@@ -6,6 +6,7 @@ import tarfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Depends, Request, UploadFile, File
@@ -60,11 +61,22 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Manage application startup and shutdown lifecycle."""
+    await startup_event()
+    try:
+        yield
+    finally:
+        await shutdown_event()
+
+
 # App FastAPI
 app = FastAPI(
     title="Container AppStore API",
     description="API bridge for managing and deploying container apps via Portainer or Arcane",
-    version="1.1.12"
+    version="1.2.0",
+    lifespan=lifespan,
 )
 
 # CORS
@@ -538,12 +550,11 @@ def _persist_imported_app_record(
     return record
 
 
-@app.on_event("startup")
 async def startup_event():
     """Startup: initialize components and scheduler"""
     global git_sync, portainer_client, arcane_client, scheduler, active_backend
     
-    logger.info("Starting AppStore Bridge API v1.1.12...")
+    logger.info("Starting AppStore Bridge API v1.2.0...")
     
     # Initialize database
     init_db()
@@ -692,7 +703,6 @@ def _resolve_active_backend():
     return "portainer"
 
 
-@app.on_event("shutdown")
 async def shutdown_event():
     """Shutdown: clean up resources"""
     global scheduler
@@ -720,7 +730,7 @@ async def health_check() -> dict:
     return {
         "status": "ok" if overall_ok else "degraded",
         "service": "AppStore Bridge API",
-        "version": "1.1.12",
+        "version": "1.2.0",
         "active_backend": active_backend,
         "portainer_connected": portainer_ok,
         "arcane_connected": arcane_ok,

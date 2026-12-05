@@ -697,9 +697,81 @@ def test_merge_image_candidates_keeps_logo_icon_and_fallback():
         "https://raw.githubusercontent.com/acme/demo/main/shot1.png",
     ]
 
-    # When README has no images, logo from tree_images is kept as icon
-    merged_no_readme = GitHubAppImporter._merge_image_candidates([], tree_images, [])
+    # When README has no images, logo from tree_images is kept as icon only (no extra tree screenshots)
+    merged_no_readme = GitHubAppImporter._merge_image_candidates(
+        [],
+        [
+            "https://raw.githubusercontent.com/acme/demo/main/assets/logo.png",
+            "https://raw.githubusercontent.com/acme/demo/main/assets/other.png",
+        ],
+        [],
+    )
     assert merged_no_readme == ["https://raw.githubusercontent.com/acme/demo/main/assets/logo.png"]
+
+
+def test_ssrf_probe_blocks_private_ips_and_allows_github(monkeypatch):
+    import socket
+
+    assert GitHubAppImporter._is_safe_probe_url("https://raw.githubusercontent.com/acme/demo/main/a.png") is True
+    assert GitHubAppImporter._is_safe_probe_url("http:///no-host.png") is False
+    assert GitHubAppImporter._is_safe_probe_url("ftp://raw.githubusercontent.com/a.png") is False
+
+    def fake_getaddrinfo_private(host, port, type=None):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_private)
+    assert GitHubAppImporter._is_safe_probe_url("https://internal.example.com/img.png") is False
+
+    def fake_getaddrinfo_public(host, port, type=None):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_public)
+    assert GitHubAppImporter._is_safe_probe_url("https://cdn.example.com/img.png") is True
+
+
+def test_cleanup_imported_app_screenshots_removes_logos_and_small_images():
+    import struct
+    from src.github_import.cleanup_images import cleanup_imported_app_screenshots
+
+    def _png(w, h):
+        return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.status_code = 206
+            self._payload = payload
+            self.headers = {"Content-Type": "image/png"}
+
+        def iter_content(self, chunk_size=16384):
+            yield self._payload
+
+        def close(self):
+            pass
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **kwargs):
+            if "tiny.png" in url:
+                return FakeResp(_png(64, 64))
+            return FakeResp(_png(1280, 720))
+
+    app = _make_test_app()
+    app.icon = None
+    app.screenshot_links = [
+        "https://raw.githubusercontent.com/acme/demo/main/logo.png",
+        "https://raw.githubusercontent.com/acme/demo/main/tiny.png",
+        "https://raw.githubusercontent.com/acme/demo/main/badge.svg",
+        "https://raw.githubusercontent.com/acme/demo/main/dashboard.png",
+    ]
+    importer = GitHubAppImporter(session=FakeSession())
+    changed = cleanup_imported_app_screenshots(importer, app)
+
+    assert changed is True
+    assert app.icon == "https://raw.githubusercontent.com/acme/demo/main/logo.png"
+    assert app.screenshot_links == [
+        "https://raw.githubusercontent.com/acme/demo/main/dashboard.png",
+    ]
 
 
 def test_check_repository_status_ok_and_404_via_web_head():
@@ -866,5 +938,17 @@ def test_github_404_endpoints_flow(monkeypatch):
             assert events[-1]["checked"] == 1
             assert events[-1]["ok"] == 1
             assert events[-1]["not_found"] == 0
+
+            # Pending scope should find 0 repos once all have status 'ok'
+            pending_resp = client.post("/api/imports/github/check-404/stream?scope=pending&limit=100")
+            assert pending_resp.status_code == 200
+            pending_events = [
+                json.loads(line)
+                for line in pending_resp.text.strip().splitlines()
+                if line.strip()
+            ]
+            assert pending_events[0]["total"] == 0
+            assert pending_events[-1]["type"] == "done"
+            assert pending_events[-1]["ok_count"] == 1
     finally:
         main_mod.app.dependency_overrides.clear()

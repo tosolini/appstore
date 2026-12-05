@@ -13,15 +13,41 @@
       <button
         type="button"
         class="btn btn-primary btn-sm"
-        :disabled="checking || deletingAll"
-        @click="run404Check"
+        :disabled="checking || deletingAll || pendingCount === 0"
+        @click="run404Check('pending', 100)"
       >
-        {{ checking ? 'Checking repositories…' : 'Check GitHub 404s' }}
+        {{ checking && activeScope === 'pending' ? 'Checking batch…' : `Check next 100 (${pendingCount} pending)` }}
+      </button>
+      <button
+        v-if="errorCount > 0"
+        type="button"
+        class="btn btn-ghost btn-sm"
+        :disabled="checking || deletingAll"
+        @click="run404Check('errors', 0)"
+      >
+        {{ checking && activeScope === 'errors' ? 'Retrying errors…' : `Retry errors (${errorCount})` }}
       </button>
       <button
         type="button"
         class="btn btn-ghost btn-sm"
-        :disabled="loading || checking"
+        :disabled="checking || deletingAll"
+        @click="run404Check('all', 0)"
+      >
+        {{ checking && activeScope === 'all' ? 'Scanning all…' : 'Full scan (all)' }}
+      </button>
+      <button
+        v-if="checking"
+        type="button"
+        class="btn btn-danger btn-sm"
+        @click="stopCheck"
+      >
+        Stop
+      </button>
+      <button
+        v-else
+        type="button"
+        class="btn btn-ghost btn-sm"
+        :disabled="loading"
         @click="loadNotFoundApps"
       >
         {{ loading ? 'Refreshing…' : 'Refresh' }}
@@ -35,8 +61,16 @@
       >
         {{ deletingAll ? 'Deleting…' : `Delete all 404 (${notFoundApps.length})` }}
       </button>
+    </div>
+
+    <div class="summary-strip reveal" :style="{ animationDelay: '70ms' }">
+      <span class="badge mono">Total: {{ totalGithubImports }}</span>
+      <span class="badge badge-success mono">OK: {{ okCount }}</span>
+      <span class="badge badge-danger-soft mono">404: {{ notFoundApps.length }}</span>
+      <span class="badge badge-warning mono">Errors: {{ errorCount }}</span>
+      <span class="badge mono">Unchecked: {{ uncheckedCount }}</span>
       <span v-if="lastCheckedAt" class="last-checked text-muted">
-        Last check: {{ formatDate(lastCheckedAt) }} · Total GitHub apps: {{ totalGithubImports }}
+        Last check: {{ formatDate(lastCheckedAt) }}
       </span>
     </div>
 
@@ -153,9 +187,14 @@ export default {
     return {
       notFoundApps: [],
       totalGithubImports: 0,
+      okCount: 0,
+      errorCount: 0,
+      uncheckedCount: 0,
       lastCheckedAt: null,
       loading: false,
       checking: false,
+      activeScope: null,
+      abortController: null,
       deletingAll: false,
       searchQuery: '',
       statusBanner: null,
@@ -170,13 +209,16 @@ export default {
     }
   },
   computed: {
+    pendingCount() {
+      return (this.uncheckedCount || 0) + (this.errorCount || 0)
+    },
     progressPercent() {
-      const total = this.progress.total || this.totalGithubImports
+      const total = this.progress.total
       if (!total) return 0
       return Math.min(100, Math.round((this.progress.checked / total) * 100))
     },
     remainingCount() {
-      const total = this.progress.total || this.totalGithubImports
+      const total = this.progress.total
       return Math.max(0, total - this.progress.checked)
     },
     filteredApps() {
@@ -207,6 +249,9 @@ export default {
         const { data } = await axios.get('/api/imports/github/not-found')
         this.notFoundApps = data.apps || []
         this.totalGithubImports = data.total_github_imports || 0
+        this.okCount = data.ok_count || 0
+        this.errorCount = data.error_count || 0
+        this.uncheckedCount = data.unchecked_count || 0
         this.lastCheckedAt = data.last_checked_at || null
         this.emitCountUpdate()
       } catch (error) {
@@ -219,20 +264,29 @@ export default {
         this.loading = false
       }
     },
-    async run404Check() {
+    stopCheck() {
+      if (this.abortController) {
+        this.abortController.abort()
+      }
+    },
+    async run404Check(scope = 'pending', limit = 100) {
       this.checking = true
+      this.activeScope = scope
       this.statusBanner = null
+      this.abortController = new AbortController()
       this.progress = {
         checked: 0,
-        total: this.totalGithubImports || 0,
+        total: 0,
         ok: 0,
         notFound: 0,
         errors: 0
       }
 
       try {
-        const response = await fetch('/api/imports/github/check-404/stream', {
-          method: 'POST'
+        const params = new URLSearchParams({ scope, limit: String(limit) })
+        const response = await fetch(`/api/imports/github/check-404/stream?${params.toString()}`, {
+          method: 'POST',
+          signal: this.abortController.signal
         })
         if (!response.ok || !response.body) {
           throw new Error(`HTTP ${response.status}`)
@@ -249,7 +303,6 @@ export default {
           const event = JSON.parse(trimmed)
           if (event.type === 'start') {
             this.progress.total = event.total || 0
-            this.totalGithubImports = event.total || this.totalGithubImports
           } else if (event.type === 'progress') {
             this.progress = {
               checked: event.checked ?? this.progress.checked,
@@ -286,24 +339,44 @@ export default {
 
         if (finalPayload) {
           this.notFoundApps = finalPayload.apps || []
-          this.totalGithubImports = finalPayload.checked ?? this.totalGithubImports
+          this.totalGithubImports = finalPayload.total_github_imports ?? this.totalGithubImports
+          this.okCount = finalPayload.ok_count ?? this.okCount
+          this.errorCount = finalPayload.error_count ?? this.errorCount
+          this.uncheckedCount = finalPayload.unchecked_count ?? this.uncheckedCount
           this.lastCheckedAt = finalPayload.checked_at || new Date().toISOString()
           this.emitCountUpdate()
 
-          const type = finalPayload.not_found > 0 ? 'warning' : 'success'
-          this.statusBanner = {
-            type,
-            message: `Checked ${finalPayload.checked} GitHub repositories: ${finalPayload.ok} OK, ${finalPayload.not_found} returned 404, ${finalPayload.errors} errors.`
+          if (finalPayload.rate_limited) {
+            this.statusBanner = {
+              type: 'warning',
+              message: `Paused due to GitHub rate-limiting after ${finalPayload.checked} repositories (${finalPayload.ok} OK, ${finalPayload.not_found} returned 404). Progress was saved — wait a moment and click "Check next 100" to resume.`
+            }
+          } else {
+            const type = finalPayload.not_found > 0 || finalPayload.errors > 0 ? 'warning' : 'success'
+            this.statusBanner = {
+              type,
+              message: `Checked ${finalPayload.checked} repositories: ${finalPayload.ok} OK, ${finalPayload.not_found} returned 404, ${finalPayload.errors} errors.`
+            }
           }
         }
       } catch (error) {
-        console.error('Error running 404 check:', error)
-        this.statusBanner = {
-          type: 'error',
-          message: error.message || 'Failed to check GitHub repositories.'
+        if (error?.name === 'AbortError') {
+          await this.loadNotFoundApps()
+          this.statusBanner = {
+            type: 'warning',
+            message: 'Scan stopped. Progress saved so far has been preserved.'
+          }
+        } else {
+          console.error('Error running 404 check:', error)
+          this.statusBanner = {
+            type: 'error',
+            message: error.message || 'Failed to check GitHub repositories.'
+          }
         }
       } finally {
         this.checking = false
+        this.activeScope = null
+        this.abortController = null
       }
     },
     async recheckApp(app) {
@@ -429,6 +502,13 @@ export default {
   display: flex;
   flex-wrap: wrap;
   gap: 0.6rem;
+  align-items: center;
+}
+
+.summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
   align-items: center;
 }
 

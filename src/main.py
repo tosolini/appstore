@@ -4,6 +4,7 @@ import io
 import logging
 import tarfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -1568,12 +1569,18 @@ async def list_github_not_found_imports(db: Session = Depends(get_db)) -> dict:
     records = load_persisted_imported_apps(db)
     github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
     not_found_records = [r for r in github_records if r.repo_status == "not_found"]
+    ok_count = sum(1 for r in github_records if r.repo_status == "ok")
+    error_count = sum(1 for r in github_records if r.repo_status == "error")
+    unchecked_count = sum(1 for r in github_records if r.repo_status is None)
     checked_dates = [r.last_checked_at for r in github_records if r.last_checked_at is not None]
     latest_checked = max(checked_dates) if checked_dates else None
 
     return {
         "total": len(not_found_records),
         "total_github_imports": len(github_records),
+        "ok_count": ok_count,
+        "error_count": error_count,
+        "unchecked_count": unchecked_count,
         "last_checked_at": latest_checked.isoformat() if latest_checked else None,
         "apps": [_serialize_import_record(record) for record in not_found_records],
     }
@@ -1637,108 +1644,182 @@ async def check_github_imports_404(db: Session = Depends(get_db)) -> dict:
 
 
 @app.post("/api/imports/github/check-404/stream")
-def check_github_imports_404_stream(db: Session = Depends(get_db)):
-    """Stream NDJSON progress events while checking all GitHub repositories for HTTP 404."""
+def check_github_imports_404_stream(
+    scope: str = Query("all"),
+    limit: int = Query(0, ge=0, le=5000),
+    db: Session = Depends(get_db),
+):
+    """Stream NDJSON progress events while checking GitHub repositories for HTTP 404.
+
+    Supports ``scope`` (``"all"``, ``"pending"`` for unchecked+errors, or ``"errors"``)
+    and ``limit`` (chunk size, ``0`` for all matching), gentle concurrency (2 workers)
+    with request pacing, incremental DB commits every 20 items, and early stop on
+    sustained GitHub 429 rate-limiting.
+    """
+    if scope not in ("all", "pending", "errors"):
+        raise HTTPException(status_code=400, detail="scope must be 'all', 'pending', or 'errors'")
+
     records = load_persisted_imported_apps(db)
-    targets = [
-        (r.id, r.source_url)
-        for r in records
-        if not is_dockerhub_source_url(r.source_url)
-    ]
+    github_records = [r for r in records if not is_dockerhub_source_url(r.source_url)]
+
+    if scope == "pending":
+        # Check never-checked repos first, then previously errored ones
+        filtered = [r for r in github_records if r.repo_status is None] + [
+            r for r in github_records if r.repo_status == "error"
+        ]
+    elif scope == "errors":
+        filtered = [r for r in github_records if r.repo_status == "error"]
+    else:
+        filtered = github_records
+
+    if limit > 0:
+        filtered = filtered[:limit]
+
+    targets = [(r.id, r.source_url) for r in filtered]
     total = len(targets)
     db_bind = db.get_bind()
     checked_at = datetime.utcnow()
+
+    def _paced_check(source_url: str, pace_seconds: float) -> dict:
+        res = _check_single_github_repo(source_url)
+        if pace_seconds > 0:
+            time.sleep(pace_seconds)
+        return res
 
     def event_stream():
         yield json.dumps({"type": "start", "total": total}) + "\n"
 
         if total == 0:
-            yield json.dumps({
-                "type": "done",
-                "checked": 0,
-                "ok": 0,
-                "not_found": 0,
-                "errors": 0,
-                "checked_at": checked_at.isoformat(),
-                "apps": [],
-            }) + "\n"
+            stream_db = Session(bind=db_bind)
+            try:
+                all_gh = [
+                    r for r in load_persisted_imported_apps(stream_db)
+                    if not is_dockerhub_source_url(r.source_url)
+                ]
+                not_found_apps = [
+                    _serialize_import_record(r) for r in all_gh if r.repo_status == "not_found"
+                ]
+                yield json.dumps({
+                    "type": "done",
+                    "checked": 0,
+                    "ok": 0,
+                    "not_found": 0,
+                    "errors": 0,
+                    "rate_limited": False,
+                    "checked_at": checked_at.isoformat(),
+                    "total_github_imports": len(all_gh),
+                    "ok_count": sum(1 for r in all_gh if r.repo_status == "ok"),
+                    "error_count": sum(1 for r in all_gh if r.repo_status == "error"),
+                    "unchecked_count": sum(1 for r in all_gh if r.repo_status is None),
+                    "apps": not_found_apps,
+                }) + "\n"
+            finally:
+                stream_db.close()
             return
 
-        results_by_id: Dict[int, dict] = {}
         checked_count = 0
         ok_count = 0
         not_found_count = 0
         error_count = 0
+        consecutive_429 = 0
+        rate_limited = False
+        pace_seconds = 0.15 if total > 10 else 0.0
+        chunk_size = 20
 
-        max_workers = min(12, total)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_id = {
-                executor.submit(_check_single_github_repo, source_url): record_id
-                for record_id, source_url in targets
-            }
-            for future in as_completed(future_to_id):
-                record_id = future_to_id[future]
-                try:
-                    res = future.result()
-                except Exception as exc:
-                    logger.warning("404 check failed for import_id=%s: %s", record_id, exc)
-                    res = {
-                        "status": "error",
-                        "http_status": None,
-                        "error": "Unexpected error while checking repository",
-                    }
-
-                results_by_id[record_id] = res
-                checked_count += 1
-                if res["status"] == "ok":
-                    ok_count += 1
-                elif res["status"] == "not_found":
-                    not_found_count += 1
-                else:
-                    error_count += 1
-
-                if checked_count % 5 == 0 or res["status"] == "not_found" or checked_count == total:
-                    yield json.dumps({
-                        "type": "progress",
-                        "checked": checked_count,
-                        "total": total,
-                        "ok": ok_count,
-                        "not_found": not_found_count,
-                        "errors": error_count,
-                    }) + "\n"
-
-        not_found_apps = []
         stream_db = Session(bind=db_bind)
         try:
-            persisted_records = (
-                stream_db.query(GitHubImportedApp)
-                .filter(GitHubImportedApp.id.in_([record_id for record_id, _ in targets]))
-                .all()
-            )
-            for record in persisted_records:
-                res = results_by_id.get(
-                    record.id,
-                    {"status": "error", "http_status": None, "error": "Check skipped"},
-                )
-                record.repo_status = res["status"]
-                record.last_check_status_code = res.get("http_status")
-                record.last_check_error = res.get("error")
-                record.last_checked_at = checked_at
-                if res["status"] == "not_found":
-                    not_found_apps.append(_serialize_import_record(record))
-            stream_db.commit()
+            with ThreadPoolExecutor(max_workers=min(2, total)) as executor:
+                for start_idx in range(0, total, chunk_size):
+                    chunk = targets[start_idx:start_idx + chunk_size]
+                    future_to_id = {
+                        executor.submit(_paced_check, source_url, pace_seconds): record_id
+                        for record_id, source_url in chunk
+                    }
+                    chunk_results: Dict[int, dict] = {}
+                    for future in as_completed(future_to_id):
+                        record_id = future_to_id[future]
+                        try:
+                            res = future.result()
+                        except Exception as exc:
+                            logger.warning("404 check failed for import_id=%s: %s", record_id, exc)
+                            res = {
+                                "status": "error",
+                                "http_status": None,
+                                "error": "Unexpected error while checking repository",
+                            }
+
+                        chunk_results[record_id] = res
+                        checked_count += 1
+                        if res["status"] == "ok":
+                            ok_count += 1
+                            consecutive_429 = 0
+                        elif res["status"] == "not_found":
+                            not_found_count += 1
+                            consecutive_429 = 0
+                        else:
+                            error_count += 1
+                            if res.get("http_status") == 429:
+                                consecutive_429 += 1
+                            else:
+                                consecutive_429 = 0
+
+                        if checked_count % 3 == 0 or res["status"] == "not_found" or checked_count == total:
+                            yield json.dumps({
+                                "type": "progress",
+                                "checked": checked_count,
+                                "total": total,
+                                "ok": ok_count,
+                                "not_found": not_found_count,
+                                "errors": error_count,
+                            }) + "\n"
+
+                    if chunk_results:
+                        persisted_chunk = (
+                            stream_db.query(GitHubImportedApp)
+                            .filter(GitHubImportedApp.id.in_(list(chunk_results.keys())))
+                            .all()
+                        )
+                        for record in persisted_chunk:
+                            res = chunk_results[record.id]
+                            record.repo_status = res["status"]
+                            record.last_check_status_code = res.get("http_status")
+                            record.last_check_error = res.get("error")
+                            record.last_checked_at = checked_at
+                        stream_db.commit()
+
+                    if consecutive_429 >= 5:
+                        rate_limited = True
+                        logger.warning(
+                            "GitHub 404 check paused early due to sustained 429 rate-limiting after %s/%s repos",
+                            checked_count,
+                            total,
+                        )
+                        break
+
+            all_gh = [
+                r for r in load_persisted_imported_apps(stream_db)
+                if not is_dockerhub_source_url(r.source_url)
+            ]
+            not_found_apps = [
+                _serialize_import_record(r) for r in all_gh if r.repo_status == "not_found"
+            ]
+
+            yield json.dumps({
+                "type": "done",
+                "checked": checked_count,
+                "ok": ok_count,
+                "not_found": not_found_count,
+                "errors": error_count,
+                "rate_limited": rate_limited,
+                "checked_at": checked_at.isoformat(),
+                "total_github_imports": len(all_gh),
+                "ok_count": sum(1 for r in all_gh if r.repo_status == "ok"),
+                "error_count": sum(1 for r in all_gh if r.repo_status == "error"),
+                "unchecked_count": sum(1 for r in all_gh if r.repo_status is None),
+                "apps": not_found_apps,
+            }) + "\n"
         finally:
             stream_db.close()
-
-        yield json.dumps({
-            "type": "done",
-            "checked": total,
-            "ok": ok_count,
-            "not_found": len(not_found_apps),
-            "errors": error_count,
-            "checked_at": checked_at.isoformat(),
-            "apps": not_found_apps,
-        }) + "\n"
 
     return StreamingResponse(
         event_stream(),

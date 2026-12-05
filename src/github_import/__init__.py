@@ -1,13 +1,16 @@
+import ipaddress
 import json
 import logging
 import platform
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 import yaml
@@ -152,11 +155,19 @@ class GitHubAppImporter:
             readme_candidates = self._extract_readme_image_candidates(
                 readme_content, owner, repo, default_branch, readme_path
             )
-            readme_images = self._rank_readme_screenshots(readme_candidates)
+            screenshot_links = self._rank_readme_screenshots(readme_candidates)[:3]
             tree_images = self._extract_tree_images(file_paths, owner, repo, default_branch)
-            image_links = self._merge_image_candidates(readme_images, tree_images, readme_candidates)
+            icon_url = self._select_icon_candidate(
+                tree_images, readme_candidates, repo_meta["owner"].get("avatar_url")
+            )
 
-            metadata = self._build_metadata(repository_url, repo_meta, image_links)
+            metadata = self._build_metadata(
+                repository_url,
+                repo_meta,
+                [],
+                icon_override=icon_url,
+                screenshot_links_override=screenshot_links,
+            )
 
             if compose_path:
                 compose_content = read_file(compose_path)
@@ -194,8 +205,7 @@ class GitHubAppImporter:
                 app.developer = metadata["developer"]
             if not app.category or app.category == "Other":
                 app.category = metadata["category"]
-            if not app.screenshot_links:
-                app.screenshot_links = metadata["screenshot_links"]
+            app.screenshot_links = metadata["screenshot_links"]
             app.tags = list(dict.fromkeys((app.tags or []) + metadata["tags"]))
             app.source_url = repository_url
             app.homepage = repo_meta.get("homepage") or None
@@ -349,33 +359,43 @@ class GitHubAppImporter:
 
         web_url = f"https://github.com/{owner}/{repo}"
         try:
-            head_fn = getattr(self.session, "head", None)
-            if callable(head_fn):
-                web_resp = head_fn(web_url, allow_redirects=True, timeout=timeout)
-            else:
-                web_resp = None
+            for attempt in range(2):
+                head_fn = getattr(self.session, "head", None)
+                if callable(head_fn):
+                    web_resp = head_fn(web_url, allow_redirects=True, timeout=timeout)
+                else:
+                    web_resp = None
 
-            if web_resp is None or web_resp.status_code == 405:
-                web_resp = self.session.get(
-                    web_url, allow_redirects=True, timeout=timeout, stream=True
-                )
-                close_fn = getattr(web_resp, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                if web_resp is None or web_resp.status_code == 405:
+                    web_resp = self.session.get(
+                        web_url, allow_redirects=True, timeout=timeout, stream=True
+                    )
+                    close_fn = getattr(web_resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
 
-            if web_resp.status_code == 200:
-                return {"status": "ok", "http_status": 200, "error": None}
-            if web_resp.status_code == 404:
+                if web_resp.status_code == 200:
+                    return {"status": "ok", "http_status": 200, "error": None}
+                if web_resp.status_code == 404:
+                    return {
+                        "status": "not_found",
+                        "http_status": 404,
+                        "error": "Repository not found (404)",
+                    }
+                if web_resp.status_code in (429, 503) and attempt == 0:
+                    retry_after_raw = (getattr(web_resp, "headers", None) or {}).get("Retry-After")
+                    try:
+                        delay = min(max(float(retry_after_raw), 1.0), 8.0) if retry_after_raw else 3.0
+                    except (TypeError, ValueError):
+                        delay = 3.0
+                    time.sleep(delay)
+                    continue
+
                 return {
-                    "status": "not_found",
-                    "http_status": 404,
-                    "error": "Repository not found (404)",
+                    "status": "error",
+                    "http_status": web_resp.status_code,
+                    "error": f"GitHub returned status {web_resp.status_code}",
                 }
-            return {
-                "status": "error",
-                "http_status": web_resp.status_code,
-                "error": f"GitHub returned status {web_resp.status_code}",
-            }
         except requests.RequestException as exc:
             logger.warning("GitHub web status check failed for %s/%s: %s", owner, repo, exc)
             return {"status": "error", "http_status": None, "error": "Repository check request failed"}
@@ -862,43 +882,86 @@ class GitHubAppImporter:
 
         return None
 
-    def _probe_image_dimensions(self, url: str) -> Optional[Tuple[int, int]]:
+    @staticmethod
+    def _is_safe_probe_url(url: str) -> bool:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme not in {"http", "https"}:
-            return None
-        if host and host not in {"raw.githubusercontent.com", "github.com", "githubusercontent.com"} and not host.endswith(".githubusercontent.com"):
-            return None
-
+        if parsed.scheme not in {"http", "https"} or not host:
+            return False
+        if (
+            host in {"raw.githubusercontent.com", "github.com", "githubusercontent.com"}
+            or host.endswith(".githubusercontent.com")
+        ):
+            return True
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
-            response = self.session.get(
-                url,
-                headers={"Range": f"bytes=0-{_MAX_PROBE_BYTES - 1}"},
-                stream=True,
-                timeout=_PROBE_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            return None
+            addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not addr_info:
+            return False
+        for _, _, _, _, sockaddr in addr_info:
+            ip_str = sockaddr[0].split("%")[0]
+            try:
+                ip = ipaddress.ip_address(ip_str)
+            except ValueError:
+                return False
+            if (
+                not ip.is_global
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                return False
+        return True
 
-        try:
-            if response.status_code not in (200, 206):
+    def _probe_image_dimensions(self, url: str) -> Optional[Tuple[int, int]]:
+        current_url = url
+        for _ in range(3):
+            if not self._is_safe_probe_url(current_url):
                 return None
-            content_type = response.headers.get("Content-Type", "")
-            chunks: List[bytes] = []
-            total = 0
-            for chunk in response.iter_content(chunk_size=16384):
-                if not chunk:
+
+            try:
+                response = self.session.get(
+                    current_url,
+                    headers={"Range": f"bytes=0-{_MAX_PROBE_BYTES - 1}"},
+                    stream=True,
+                    timeout=_PROBE_TIMEOUT_SECONDS,
+                    allow_redirects=False,
+                )
+            except Exception:
+                return None
+
+            try:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("Location")
+                    if not location:
+                        return None
+                    current_url = urljoin(current_url, location)
                     continue
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= _MAX_PROBE_BYTES:
-                    break
-            data = b"".join(chunks)[:_MAX_PROBE_BYTES]
-            return self._parse_image_dimensions(data, content_type)
-        except Exception:
-            return None
-        finally:
-            response.close()
+                if response.status_code not in (200, 206):
+                    return None
+                content_type = response.headers.get("Content-Type", "")
+                chunks: List[bytes] = []
+                total = 0
+                for chunk in response.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= _MAX_PROBE_BYTES:
+                        break
+                data = b"".join(chunks)[:_MAX_PROBE_BYTES]
+                return self._parse_image_dimensions(data, content_type)
+            except Exception:
+                return None
+            finally:
+                response.close()
+
+        return None
 
     def _rank_readme_screenshots(self, candidates: List[Dict[str, Any]]) -> List[str]:
         if not candidates:
@@ -988,44 +1051,40 @@ class GitHubAppImporter:
         return [url for _, url in sorted(candidates, key=lambda item: (item[0], item[1]))[:8]]
 
     @staticmethod
+    def _select_icon_candidate(
+        tree_images: List[str],
+        readme_candidates: List[Dict[str, Any]],
+        owner_avatar: Optional[str] = None,
+    ) -> Optional[str]:
+        for url in tree_images:
+            if GitHubAppImporter._is_logo_candidate(url):
+                return url
+        for item in readme_candidates:
+            if GitHubAppImporter._is_logo_candidate(item["url"], item.get("alt") or ""):
+                return item["url"]
+            w = item.get("width")
+            h = item.get("height")
+            if w and h and (w < 300 or h < 150 or w * h < 60_000):
+                return item["url"]
+        if tree_images:
+            return tree_images[0]
+        return owner_avatar
+
+    @staticmethod
     def _merge_image_candidates(
         readme_images: List[str],
         tree_images: List[str],
         readme_candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> List[str]:
+        icon_url = GitHubAppImporter._select_icon_candidate(
+            tree_images, readme_candidates or [], None
+        )
         merged: List[str] = []
-
-        # Pick an icon/logo candidate first so index 0 stays suitable for app.icon
-        # when available (matching existing behavior for repos with logos or no README images).
-        icon_url: Optional[str] = None
-        for url in tree_images:
-            if GitHubAppImporter._is_logo_candidate(url):
-                icon_url = url
-                break
-        if not icon_url and readme_candidates:
-            for item in readme_candidates:
-                if GitHubAppImporter._is_logo_candidate(item["url"], item.get("alt") or ""):
-                    icon_url = item["url"]
-                    break
-        if not icon_url and tree_images and not readme_images:
-            icon_url = tree_images[0]
-
         if icon_url:
             merged.append(icon_url)
-
-        for image_url in readme_images:
+        for image_url in readme_images[:3]:
             if image_url not in merged:
                 merged.append(image_url)
-
-        for image_url in tree_images:
-            if image_url not in merged:
-                merged.append(image_url)
-
-        if readme_candidates and len(merged) <= (1 if icon_url else 0):
-            for item in readme_candidates:
-                if item["url"] not in merged:
-                    merged.append(item["url"])
-
         return merged
 
     @staticmethod
@@ -1059,11 +1118,23 @@ class GitHubAppImporter:
         return f"{RAW_GITHUB_BASE}/{owner}/{repo}/{branch}/{relative_path}"
 
     @staticmethod
-    def _build_metadata(repository_url: str, repo_meta: Dict[str, Any], image_links: List[str]) -> Dict[str, Any]:
+    def _build_metadata(
+        repository_url: str,
+        repo_meta: Dict[str, Any],
+        image_links: List[str],
+        icon_override: Optional[str] = None,
+        screenshot_links_override: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         title = repo_meta["name"]
         description = repo_meta.get("description") or f"Imported from {repo_meta['full_name']}"
-        icon = image_links[0] if image_links else repo_meta["owner"].get("avatar_url")
-        screenshot_links = image_links[1:] if len(image_links) > 1 else []
+        icon = icon_override if icon_override is not None else (
+            image_links[0] if image_links else repo_meta["owner"].get("avatar_url")
+        )
+        screenshot_links = (
+            screenshot_links_override
+            if screenshot_links_override is not None
+            else (image_links[1:] if len(image_links) > 1 else [])
+        )
         category = GitHubAppImporter._infer_category(repo_meta.get("topics", []), description)
         tags = list(dict.fromkeys((repo_meta.get("topics") or []) + ["github-import"]))
 
@@ -1142,6 +1213,11 @@ class GitHubAppImporter:
         for key, value in defaults.items():
             if not x_casaos.get(key):
                 x_casaos[key] = value
+
+        if metadata["screenshot_links"]:
+            x_casaos["screenshot_link"] = metadata["screenshot_links"]
+        else:
+            x_casaos.pop("screenshot_link", None)
 
         compose["x-casaos"] = x_casaos
         return yaml.safe_dump(compose, sort_keys=False, allow_unicode=False)

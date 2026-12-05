@@ -323,7 +323,21 @@ class GitHubAppImporter:
                         "http_status": 404,
                         "error": "Repository not found (404)",
                     }
-                if api_resp.status_code not in (403, 429):
+                if api_resp.status_code == 403:
+                    remaining = api_resp.headers.get("X-RateLimit-Remaining")
+                    message = ""
+                    try:
+                        message = (api_resp.json() or {}).get("message", "")
+                    except Exception:
+                        message = ""
+                    is_rate_limited = remaining == "0" or "rate limit" in message.lower()
+                    if not is_rate_limited:
+                        return {
+                            "status": "error",
+                            "http_status": 403,
+                            "error": "GitHub API returned 403 (forbidden); token may lack access to this repo",
+                        }
+                elif api_resp.status_code != 429:
                     return {
                         "status": "error",
                         "http_status": api_resp.status_code,

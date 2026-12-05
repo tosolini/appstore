@@ -1659,7 +1659,6 @@ def check_github_imports_404_stream(db: Session = Depends(get_db)):
             }) + "\n"
             return
 
-        record_by_id = {record.id: record for record in github_records}
         results_by_id: Dict[int, dict] = {}
         checked_count = 0
         ok_count = 0

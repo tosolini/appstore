@@ -66,9 +66,8 @@ def run_cleanup(
         query = db.query(GitHubImportedApp)
         if limit > 0:
             query = query.limit(limit)
-        records: List[GitHubImportedApp] = query.all()
-        total = len(records)
-        for record in records:
+        total = query.count()
+        for record in query:
             stats["scanned"] += 1
             app = App.model_validate(json.loads(record.payload_json))
             before_count = len(app.screenshot_links or [])

@@ -1,5 +1,5 @@
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class LocalizedString(BaseModel):
@@ -50,8 +50,8 @@ class App(BaseModel):
     compatibility_warning: Optional[str] = None
     unsupported_services: List[str] = []
     
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "app_id": "syncthing",
                 "title": "Syncthing",
@@ -61,9 +61,10 @@ class App(BaseModel):
                 "category": "Backup",
                 "port_map": "8384",
                 "main_service": "syncthing",
-                "repository_source": "CasaOS"
+                "repository_source": "CasaOS",
             }
         }
+    )
 
 
 class DeployRequest(BaseModel):

@@ -70,11 +70,11 @@
         </span>
       </div>
 
-      <section v-if="app.screenshot_links && app.screenshot_links.length" class="screenshots reveal">
+      <section v-if="visibleScreenshots.length" class="screenshots reveal">
         <div class="screenshots-grid">
           <div
-            v-for="(img, idx) in app.screenshot_links.slice(0, 3)"
-            :key="idx"
+            v-for="(img, idx) in visibleScreenshots"
+            :key="img"
             class="screenshot-wrapper"
             @click="openLightbox(idx)"
             role="button"
@@ -83,7 +83,7 @@
             @keydown.space.prevent="openLightbox(idx)"
             :aria-label="`Open screenshot ${idx + 1}`"
           >
-            <img :src="img" :alt="`Screenshot ${idx + 1}`" class="screenshot" loading="lazy" v-img-fallback>
+            <img :src="img" :alt="`Screenshot ${idx + 1}`" class="screenshot" loading="lazy" @error="markScreenshotBroken(img)">
             <div class="screenshot-overlay">
               <span class="magnifier">
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -96,19 +96,19 @@
         </div>
       </section>
 
-      <div v-if="lightboxOpen" class="lightbox-overlay" @click="closeLightbox">
+      <div v-if="lightboxOpen && visibleScreenshots.length" class="lightbox-overlay" @click="closeLightbox">
         <button class="lightbox-close" @click.stop="closeLightbox" aria-label="Close">✕</button>
         <button class="lightbox-prev" @click.stop="prevImage" v-if="currentImageIndex > 0" aria-label="Previous">❮</button>
         <div class="lightbox-content" @click.stop>
           <img
-            :src="app.screenshot_links[currentImageIndex]"
+            :src="visibleScreenshots[currentImageIndex]"
             :alt="`Screenshot ${currentImageIndex + 1}`"
             class="lightbox-image"
-            v-img-fallback
+            @error="markScreenshotBroken(visibleScreenshots[currentImageIndex])"
           >
         </div>
-        <button class="lightbox-next" @click.stop="nextImage" v-if="currentImageIndex < app.screenshot_links.length - 1" aria-label="Next">❯</button>
-        <div class="lightbox-counter" @click.stop>{{ currentImageIndex + 1 }} / {{ app.screenshot_links.length }}</div>
+        <button class="lightbox-next" @click.stop="nextImage" v-if="currentImageIndex < visibleScreenshots.length - 1" aria-label="Next">❯</button>
+        <div class="lightbox-counter" @click.stop>{{ currentImageIndex + 1 }} / {{ visibleScreenshots.length }}</div>
       </div>
 
       <div class="detail-layout">
@@ -294,7 +294,8 @@ export default {
       activeSideTab: 'info',
       isFavorite: false,
       resyncing: false,
-      resyncStatus: null
+      resyncStatus: null,
+      brokenScreenshots: {}
     }
   },
   mounted() {
@@ -305,11 +306,17 @@ export default {
     '$route.params.id'(newId, oldId) {
       if (newId && newId !== oldId) {
         this.resyncStatus = null
+        this.brokenScreenshots = {}
         this.loadAppDetail()
       }
     }
   },
   computed: {
+    visibleScreenshots() {
+      return (this.app?.screenshot_links || [])
+        .slice(0, 3)
+        .filter((url) => url && !this.brokenScreenshots[url])
+    },
     activeBackendLabel() {
       return this.activeBackend.charAt(0).toUpperCase() + this.activeBackend.slice(1)
     },
@@ -506,6 +513,16 @@ export default {
         return yaml
       }
     },
+    markScreenshotBroken(url) {
+      if (!url) return
+      this.brokenScreenshots = { ...this.brokenScreenshots, [url]: true }
+      if (this.currentImageIndex >= this.visibleScreenshots.length) {
+        this.currentImageIndex = Math.max(0, this.visibleScreenshots.length - 1)
+      }
+      if (this.visibleScreenshots.length === 0 && this.lightboxOpen) {
+        this.closeLightbox()
+      }
+    },
     openLightbox(index) {
       this.currentImageIndex = index
       this.lightboxOpen = true
@@ -516,7 +533,7 @@ export default {
       document.body.style.overflow = 'auto'
     },
     nextImage() {
-      if (this.currentImageIndex < this.app.screenshot_links.length - 1) {
+      if (this.currentImageIndex < this.visibleScreenshots.length - 1) {
         this.currentImageIndex++
       }
     },

@@ -952,3 +952,54 @@ def test_github_404_endpoints_flow(monkeypatch):
             assert pending_events[-1]["ok_count"] == 1
     finally:
         main_mod.app.dependency_overrides.clear()
+
+
+def test_scrape_repository_metadata_extracts_topics_and_homepage_from_sidebar_json():
+    html = """
+    <html><head>
+      <meta property="og:title" content="GitHub - acme/demo" />
+      <meta property="og:description" content="Demo app" />
+      <meta property="og:image" content="https://avatars.githubusercontent.com/u/1" />
+    </head><body>
+      <script type="application/json">
+        {"sidebarAbout":{"description":"Demo app","website":"https://demo.example.com","topics":[{"name":"docker"},{"name":"self-hosted"},{"name":"monitoring"}]}}
+      </script>
+    </body></html>
+    """
+    from types import SimpleNamespace
+    importer = GitHubAppImporter()
+    importer.session.get = lambda url, timeout=20: SimpleNamespace(status_code=200, text=html)
+    meta = importer._scrape_repository_metadata("https://github.com/acme/demo")
+
+    assert meta["homepage"] == "https://demo.example.com"
+    assert meta["topics"] == ["docker", "self-hosted", "monitoring"]
+
+
+def test_scrape_repository_metadata_extracts_topics_and_homepage_from_html_links():
+    html = """
+    <html><body>
+      <span class="websiteLink__abc prc-Truncate" title="demo.example.org">
+        <a class="text-bold" href="https://demo.example.org/docs" target="_blank">demo.example.org/docs</a>
+      </span>
+      <div class="prc-TopicTag-TopicTagGroup">
+        <a class="prc-TopicTag" href="/topics/homelab">homelab</a>
+        <a class="prc-TopicTag" href="/topics/docker">docker</a>
+        <a class="prc-TopicTag" href="/topics/homelab">homelab</a>
+      </div>
+    </body></html>
+    """
+    from types import SimpleNamespace
+    importer = GitHubAppImporter()
+    importer.session.get = lambda url, timeout=20: SimpleNamespace(status_code=200, text=html)
+    meta = importer._scrape_repository_metadata("https://github.com/acme/demo")
+
+    assert meta["homepage"] == "https://demo.example.org/docs"
+    assert meta["topics"] == ["homelab", "docker"]
+
+
+def test_normalize_homepage_url():
+    assert GitHubAppImporter._normalize_homepage_url("  uptime.kuma.pet ") == "https://uptime.kuma.pet"
+    assert GitHubAppImporter._normalize_homepage_url("http://example.com") == "http://example.com"
+    assert GitHubAppImporter._normalize_homepage_url("javascript:alert(1)") is None
+    assert GitHubAppImporter._normalize_homepage_url("   ") is None
+    assert GitHubAppImporter._normalize_homepage_url(None) is None

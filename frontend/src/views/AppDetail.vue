@@ -199,10 +199,10 @@
                   </a>
                 </dd>
               </div>
-              <div class="info-item" v-if="app.homepage">
+              <div class="info-item" v-if="safeHomepage">
                 <dt>Homepage</dt>
                 <dd>
-                  <a :href="app.homepage" target="_blank" rel="noopener noreferrer" class="source-link">
+                  <a :href="safeHomepage" target="_blank" rel="noopener noreferrer" class="source-link">
                     {{ homepageLabel }}
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M7 17 17 7M9 7h8v8" />

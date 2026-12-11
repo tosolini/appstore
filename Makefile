@@ -1,12 +1,16 @@
+-include .env
+
 COMPOSE := docker compose
 IMAGE := container-appstore:latest
 TRIVY_IMAGE := aquasec/trivy:latest
 TRIVY_CACHE := trivy_cache
+OMLX_API_KEY ?= 1234
+OMLX_MODEL   ?= gemma-4-E4B-it-oQ4e-mtp
 
-.PHONY: help up down build rebuild restart logs shell ps frontend cleanup-screenshots test scan scan-fs scan-image
+.PHONY: help up down build rebuild restart logs shell ps frontend cleanup-screenshots test scan scan-fs scan-image review review-dry review-pr
 
 help: ## Mostra tutti i comandi disponibili
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' Makefile | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 up: ## Avvia i container in background
@@ -59,3 +63,30 @@ scan-fs: ## Scansiona dipendenze, segreti e Dockerfile/config con Trivy
 scan-image: ## Scansiona l'immagine Docker $(IMAGE) per vulnerabilita' note con Trivy
 	docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(TRIVY_CACHE):/root/.cache $(TRIVY_IMAGE) \
 		image --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 $(IMAGE)
+
+review: ## Code review AI in locale (senza toccare GitHub)
+	docker run --rm \
+		-v "$(CURDIR):/repo:ro" \
+		-e OMLX_API_KEY="$(OMLX_API_KEY)" \
+		-e OMLX_MODEL="$(OMLX_MODEL)" \
+		local-pr-review --local
+
+review-dry: ## Anteprima della review sulla PR aperta su GitHub
+	@TOKEN="$${GITHUB_TOKEN:-$$(gh auth token 2>/dev/null)}"; \
+	if [ -z "$$TOKEN" ]; then echo "Errore: imposta GITHUB_TOKEN o esegui 'gh auth login'"; exit 1; fi; \
+	docker run --rm \
+		-v "$(CURDIR):/repo:ro" \
+		-e GITHUB_TOKEN="$$TOKEN" \
+		-e OMLX_API_KEY="$(OMLX_API_KEY)" \
+		-e OMLX_MODEL="$(OMLX_MODEL)" \
+		local-pr-review --dry-run
+
+review-pr: ## Pubblica la review come commento sulla PR aperta su GitHub
+	@TOKEN="$${GITHUB_TOKEN:-$$(gh auth token 2>/dev/null)}"; \
+	if [ -z "$$TOKEN" ]; then echo "Errore: imposta GITHUB_TOKEN o esegui 'gh auth login'"; exit 1; fi; \
+	docker run --rm \
+		-v "$(CURDIR):/repo:ro" \
+		-e GITHUB_TOKEN="$$TOKEN" \
+		-e OMLX_API_KEY="$(OMLX_API_KEY)" \
+		-e OMLX_MODEL="$(OMLX_MODEL)" \
+		local-pr-review

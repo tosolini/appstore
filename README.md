@@ -86,6 +86,11 @@ make restart   # Restart containers
 make logs      # Follow API logs
 make shell     # Interactive shell in the API container
 make ps        # Container status
+make test      # Run Python unit tests (pytest) inside the API container
+make scan      # Run Trivy security scan (filesystem + Docker image)
+make review    # Run local AI code review (without touching GitHub)
+make review-dry # Preview AI review on open GitHub PR
+make review-pr # Post AI review comment on open GitHub PR
 make help      # List all commands
 ```
 
@@ -265,6 +270,12 @@ curl -X POST http://localhost:8888/api/imports/dockerhub \
 ```
 
 If the image description documents a compose stack, it is reused as-is; otherwise a single-service stack is generated for the image (`latest` tag) with ports detected from the image itself.
+
+## Release notes — v1.2.1 (GitHub topics & homepage, AI PR review)
+
+- **GitHub topics & homepage extraction (`src/github_import/__init__.py`):** extracts repository topics and homepage URLs on both GitHub API and HTML fallback (`_scrape_repository_metadata`) during import and resync, normalizing and validating homepage URLs (`_normalize_homepage_url`) and falling back to `docker-compose.yml` metadata if absent.
+- **App detail topics & homepage (`frontend/src/views/AppDetail.vue`):** displays repository topics as tag chips in the **About** panel (filtering out internal `github-import`) and adds the formatted **Homepage** external link in the **Information** panel.
+- **Local AI PR review (`Makefile`, `.env.example`):** added `make review`, `make review-dry`, and `make review-pr` targets powered by `local-pr-review`, with `OMLX_API_KEY` and `OMLX_MODEL` configurable via `.env`.
 
 ## Release notes — v1.2.0 (Makefile tests & Trivy scan, screenshot resilience, cleanup)
 

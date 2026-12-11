@@ -116,8 +116,8 @@
           <section class="panel about-panel reveal">
             <h2 class="panel-title">About</h2>
             <p class="about-text">{{ app.description }}</p>
-            <div v-if="displayTags.length" class="about-tags" aria-label="Topics">
-              <span v-for="tag in displayTags" :key="tag" class="tag-chip">{{ tag }}</span>
+            <div v-if="displayTags.length" class="about-tags" aria-label="Topics" role="list">
+              <span v-for="tag in displayTags" :key="tag" class="tag-chip" role="listitem">{{ tag }}</span>
             </div>
             <div class="about-links">
               <a v-if="app.source_url" :href="app.source_url" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">

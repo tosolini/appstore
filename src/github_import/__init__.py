@@ -188,7 +188,7 @@ class GitHubAppImporter:
                 app_id=app_id,
                 repository_source=IMPORT_SOURCE_NAME,
                 source_url=repository_url,
-                homepage=repo_meta.get("homepage") or None,
+                homepage=metadata.get("homepage"),
             )
             if not app:
                 raise GitHubImportError("Generated compose file could not be parsed")
@@ -208,7 +208,7 @@ class GitHubAppImporter:
             app.screenshot_links = metadata["screenshot_links"]
             app.tags = list(dict.fromkeys((app.tags or []) + metadata["tags"]))
             app.source_url = repository_url
-            app.homepage = repo_meta.get("homepage") or None
+            app.homepage = metadata.get("homepage") or self._normalize_homepage_url(app.homepage)
             app.source_type = "dockerfile" if dockerfile_path and not compose_path else "compose"
             if docker_dir_fallback:
                 import_strategy = "docker-dir-fallback"
@@ -460,14 +460,92 @@ class GitHubAppImporter:
         description = self._extract_meta_content(html, "og:description") or self._extract_meta_name(html, "description")
         title = self._extract_meta_content(html, "og:title")
         image = self._extract_meta_content(html, "og:image")
+        homepage = self._extract_homepage_from_html(html) or ""
+        topics = self._extract_topics_from_html(html)
 
         return {
             "title": title,
             "description": description,
             "avatar_url": image,
-            "homepage": "",
-            "topics": [],
+            "homepage": homepage,
+            "topics": topics,
         }
+
+    @staticmethod
+    def _normalize_homepage_url(url: Optional[str]) -> Optional[str]:
+        """Normalize and validate an external homepage URL."""
+        if not url or not isinstance(url, str):
+            return None
+        cleaned = url.strip()
+        if not cleaned:
+            return None
+        parsed = urlparse(cleaned)
+        if parsed.scheme:
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                return None
+            return cleaned
+        cleaned = f"https://{cleaned.lstrip('/')}"
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return None
+        return cleaned
+
+    @classmethod
+    def _extract_homepage_from_html(cls, html: str) -> Optional[str]:
+        """Extract repository homepage URL from GitHub HTML About sidebar."""
+        scan = html[:1_000_000]
+        json_match = re.search(
+            r'"sidebarAbout(?:Data)?"\s*:\s*\{[^{}]*?"website"\s*:\s*"((?:\\.|[^"\\])*)"',
+            scan,
+        )
+        if json_match:
+            try:
+                raw_url = json.loads(f'"{json_match.group(1)}"')
+            except json.JSONDecodeError:
+                raw_url = json_match.group(1)
+            normalized = cls._normalize_homepage_url(raw_url)
+            if normalized:
+                return normalized
+
+        link_match = re.search(
+            r'<span\b[^>]*\bclass=["\'][^"\']*\bwebsiteLink(?:__|\b)[^"\']*["\'][^>]*>.*?<a\b[^>]*\bhref=["\']([^"\']+)["\']',
+            scan,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if link_match:
+            return cls._normalize_homepage_url(link_match.group(1))
+        return None
+
+    @staticmethod
+    def _extract_topics_from_html(html: str) -> List[str]:
+        """Extract repository topic tags from GitHub HTML About sidebar."""
+        scan = html[:1_000_000]
+        topics: List[str] = []
+
+        json_match = re.search(
+            r'"sidebarAbout(?:Data)?"\s*:\s*\{.*?"topics"\s*:\s*(\[[^\]]*\])',
+            scan,
+            flags=re.DOTALL,
+        )
+        if json_match:
+            try:
+                parsed_topics = json.loads(json_match.group(1))
+                if isinstance(parsed_topics, list):
+                    for item in parsed_topics:
+                        if isinstance(item, dict) and isinstance(item.get("name"), str):
+                            name = item["name"].strip()
+                            if name:
+                                topics.append(name)
+            except json.JSONDecodeError:
+                pass
+
+        if not topics:
+            for match in re.finditer(r'<a\b[^>]*\bhref=["\']/topics/([^"\'?#/]+)["\'][^>]*>', scan, flags=re.IGNORECASE):
+                slug = match.group(1).strip()
+                if slug:
+                    topics.append(slug)
+
+        return list(dict.fromkeys(topics))
 
     @staticmethod
     def _extract_meta_content(html: str, property_name: str) -> Optional[str]:
@@ -1148,7 +1226,7 @@ class GitHubAppImporter:
             "tags": tags,
             "screenshot_links": screenshot_links,
             "source_url": repository_url,
-            "homepage": repo_meta.get("homepage") or None,
+            "homepage": GitHubAppImporter._normalize_homepage_url(repo_meta.get("homepage")),
         }
 
     @staticmethod

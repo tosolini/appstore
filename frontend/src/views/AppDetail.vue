@@ -116,6 +116,9 @@
           <section class="panel about-panel reveal">
             <h2 class="panel-title">About</h2>
             <p class="about-text">{{ app.description }}</p>
+            <div v-if="displayTags.length" class="about-tags" aria-label="Topics" role="list">
+              <span v-for="tag in displayTags" :key="tag" class="tag-chip" role="listitem">{{ tag }}</span>
+            </div>
             <div class="about-links">
               <a v-if="app.source_url" :href="app.source_url" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -190,6 +193,17 @@
                 <dd>
                   <a :href="app.source_url" target="_blank" rel="noopener noreferrer" class="source-link">
                     {{ sourceLabel }}
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M7 17 17 7M9 7h8v8" />
+                    </svg>
+                  </a>
+                </dd>
+              </div>
+              <div class="info-item" v-if="safeHomepage">
+                <dt>Homepage</dt>
+                <dd>
+                  <a :href="safeHomepage" target="_blank" rel="noopener noreferrer" class="source-link">
+                    {{ homepageLabel }}
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M7 17 17 7M9 7h8v8" />
                     </svg>
@@ -330,6 +344,19 @@ export default {
       if (this.isDockerHubImport) return 'Docker Hub'
       if (this.isGitHubImport) return 'GitHub'
       return 'Source'
+    },
+    homepageLabel() {
+      if (!this.app?.homepage) return ''
+      try {
+        const u = new URL(this.app.homepage)
+        const path = u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '')
+        return `${u.hostname}${path}`
+      } catch {
+        return this.app.homepage
+      }
+    },
+    displayTags() {
+      return (this.app?.tags || []).filter((tag) => tag && tag !== 'github-import')
     },
     resyncTitle() {
       if (this.isDockerHubImport) return 'Re-import this image from Docker Hub'
@@ -1016,6 +1043,25 @@ export default {
   display: flex;
   gap: 0.6rem;
   flex-wrap: wrap;
+}
+
+.about-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 1.1rem;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.65rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  background: var(--color-bg-tertiary);
+  border: 1px solid var(--color-border);
 }
 
 /* Compose */

@@ -1003,3 +1003,19 @@ def test_normalize_homepage_url():
     assert GitHubAppImporter._normalize_homepage_url("javascript:alert(1)") is None
     assert GitHubAppImporter._normalize_homepage_url("   ") is None
     assert GitHubAppImporter._normalize_homepage_url(None) is None
+
+
+def test_extract_topics_from_html_handles_nested_json_and_adversarial_inputs():
+    nested_html = (
+        '<script type="application/json">'
+        '{"sidebarAboutData":{"description":"App [v2]","owner":{"login":"acme"},'
+        '"topics":[{"name":"docker"},{"name":"self-hosted"}]}}'
+        "</script>"
+    )
+    assert GitHubAppImporter._extract_topics_from_html(nested_html) == ["docker", "self-hosted"]
+
+    redos_payload = '"sidebarAbout":{{' * 5000 + '"topics":[' * 5000
+    assert GitHubAppImporter._extract_topics_from_html(redos_payload) == []
+
+    deep_payload = '"sidebarAbout":' + '{"a":' * 2000
+    assert GitHubAppImporter._extract_topics_from_html(deep_payload) == []

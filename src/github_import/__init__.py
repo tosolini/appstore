@@ -522,22 +522,23 @@ class GitHubAppImporter:
         scan = html[:1_000_000]
         topics: List[str] = []
 
-        json_match = re.search(
-            r'"sidebarAbout(?:Data)?"\s*:\s*\{.*?"topics"\s*:\s*(\[[^\]]*\])',
-            scan,
-            flags=re.DOTALL,
-        )
-        if json_match:
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r'"sidebarAbout(?:Data)?"\s*:\s*(?=\{)', scan):
             try:
-                parsed_topics = json.loads(json_match.group(1))
-                if isinstance(parsed_topics, list):
-                    for item in parsed_topics:
-                        if isinstance(item, dict) and isinstance(item.get("name"), str):
-                            name = item["name"].strip()
-                            if name:
-                                topics.append(name)
-            except json.JSONDecodeError:
-                pass
+                sidebar_obj, _ = decoder.raw_decode(scan, match.end())
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            if not isinstance(sidebar_obj, dict):
+                continue
+            parsed_topics = sidebar_obj.get("topics")
+            if isinstance(parsed_topics, list):
+                for item in parsed_topics:
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        name = item["name"].strip()
+                        if name:
+                            topics.append(name)
+                if topics:
+                    break
 
         if not topics:
             for match in re.finditer(r'<a\b[^>]*\bhref=["\']/topics/([^"\'?#/]+)["\'][^>]*>', scan, flags=re.IGNORECASE):
